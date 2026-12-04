@@ -172,6 +172,11 @@ export function VideoTrimmerView({
   const handleTrim = async () => {
     if (!uploadedVideo) return
     setError(null)
+    // If cut point is at the very end, keep full original video instantaneously
+    if (analysis && cutTime >= analysis.video_info.duration - 0.05) {
+      handleKeepFullVideo()
+      return
+    }
     setStage('trimming')
     try {
       const res = await api.trimVideo(uploadedVideo.video_id, cutTime, trimMode)
@@ -183,6 +188,32 @@ export function VideoTrimmerView({
       setStage('review')
       onNotify?.(err.message, 'error')
     }
+  }
+
+  const handleKeepFullVideo = () => {
+    if (!uploadedVideo || !analysis) return
+    const orig = analysis.video_info
+    const fullResult = {
+      source_video_id: uploadedVideo.video_id,
+      trimmed_video_id: uploadedVideo.video_id,
+      original_filename: uploadedVideo.original_filename,
+      stream_url: uploadedVideo.stream_url,
+      thumbnail_url: uploadedVideo.thumbnail_url,
+      cut_time: orig.duration,
+      removed_duration: 0,
+      encoding_mode: 'original_uncut',
+      original_info: orig,
+      trimmed_info: orig,
+      quality_report: {
+        same_resolution: true,
+        same_fps: true,
+        audio_copied: Boolean(orig.has_audio),
+        target_cut_delta_seconds: 0,
+      },
+    }
+    setTrimResult(fullResult)
+    setStage('trimmed')
+    onNotify?.('Video conservado completo (100% original sin recortar) ✓', 'success')
   }
 
   const handleReset = () => {
@@ -499,15 +530,27 @@ export function VideoTrimmerView({
             </div>
           )}
 
-          <button
-            type="button"
-            id="confirm-trim-btn"
-            onClick={handleTrim}
-            className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99]"
-          >
-            <Scissors className="h-4 w-4" />
-            Recortar en {formatTimecode(cutTime)}
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              id="confirm-trim-btn"
+              onClick={handleTrim}
+              className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99]"
+            >
+              <Scissors className="h-4 w-4" />
+              Recortar en {formatTimecode(cutTime)}
+            </button>
+
+            <button
+              type="button"
+              id="keep-full-video-btn"
+              onClick={handleKeepFullVideo}
+              className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl border border-white/15 bg-[#1D1D24] px-5 text-xs font-semibold text-zinc-200 transition hover:bg-[#272731] active:scale-[0.99]"
+            >
+              <Film className="h-4 w-4 text-zinc-300" />
+              Dejar video completo (sin recortar · {formatTimecode(duration)})
+            </button>
+          </div>
         </section>
       </div>
     )
@@ -523,7 +566,9 @@ export function VideoTrimmerView({
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-[#F5F5F5]">Recorte completado</h1>
+            <h1 className="text-lg font-bold tracking-tight text-[#F5F5F5]">
+              {trimResult.encoding_mode === 'original_uncut' ? 'Video completo listo' : 'Recorte completado'}
+            </h1>
             <p className="text-xs text-[#999999]">Verifica el resultado antes de añadir tus metadatos.</p>
           </div>
           <button
@@ -554,7 +599,11 @@ export function VideoTrimmerView({
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#F4F4F6]">Comparación técnica</h2>
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-              {trimResult.encoding_mode === 'stream_copy' ? 'Stream Copy' : 'Alta fidelidad CRF 16'}
+              {trimResult.encoding_mode === 'original_uncut'
+                ? 'Original completo'
+                : trimResult.encoding_mode === 'stream_copy'
+                  ? 'Stream Copy'
+                  : 'Alta fidelidad CRF 16'}
             </span>
           </div>
 

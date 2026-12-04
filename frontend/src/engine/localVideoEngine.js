@@ -421,6 +421,29 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
     throw new Error('Video fuente no encontrado. Vuelve a importarlo.')
   }
 
+  const orig = rec.videoInfo
+  // Instant lossless bypass if user keeps the full video uncut
+  if (cutTime >= orig.duration - 0.05) {
+    return {
+      source_video_id: videoId,
+      trimmed_video_id: videoId,
+      original_filename: rec.originalFilename,
+      stream_url: rec.url,
+      thumbnail_url: rec.thumbnailUrl,
+      cut_time: orig.duration,
+      removed_duration: 0,
+      encoding_mode: 'original_uncut',
+      original_info: orig,
+      trimmed_info: orig,
+      quality_report: {
+        same_resolution: true,
+        same_fps: true,
+        audio_copied: true,
+        target_cut_delta_seconds: 0,
+      },
+    }
+  }
+
   const ff = await getLoadedFfmpeg()
   const ext = rec.originalFilename.toLowerCase().endsWith('.mov') ? '.mov' : '.mp4'
   const inputName = `in_${Date.now()}${ext}`
@@ -543,7 +566,6 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
 
   const trimmedBlob = new Blob([outBytes.buffer], { type: 'video/mp4' })
   const registered = await registerLocalVideoBlob(trimmedBlob, rec.originalFilename)
-  const orig = rec.videoInfo
   const trim = registered.video_info
 
   return {

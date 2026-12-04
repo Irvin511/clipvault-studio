@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  Maximize2,
   RefreshCw,
   RotateCcw,
   Save,
@@ -17,6 +18,7 @@ import {
   Smartphone,
   StickyNote,
   Trash2,
+  X,
 } from 'lucide-react'
 import { api, IS_STANDALONE, resolveApiUrl } from '../api/client'
 import {
@@ -83,6 +85,7 @@ export function ProjectDetailView({
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [templatesOpen, setTemplatesOpen] = useState(false)
+  const [videoLightboxOpen, setVideoLightboxOpen] = useState(false)
   const [downloadedVideo, setDownloadedVideo] = useState(false)
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
 
@@ -453,19 +456,32 @@ export function ProjectDetailView({
       {/* STEP 1 OF MODO PUBLICAR: Compact Player + Native Share & Download CTAs */}
       <section className="studio-card space-y-4 p-4">
         <div className="flex items-start gap-3.5">
-          <div className="w-[104px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black">
-            {videoStreamUrl ? (
-              <video
-                src={videoStreamUrl}
-                controls
-                playsInline
-                preload="metadata"
-                className="aspect-[9/16] w-full bg-black object-contain"
-              />
-            ) : (
-              <div className="flex aspect-[9/16] w-full items-center justify-center text-xs text-zinc-500">
-                9:16
-              </div>
+          <div className="w-[104px] shrink-0 space-y-1.5">
+            <div className="overflow-hidden rounded-xl border border-white/10 bg-black">
+              {videoStreamUrl ? (
+                <video
+                  src={videoStreamUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="aspect-[9/16] w-full bg-black object-contain"
+                />
+              ) : (
+                <div className="flex aspect-[9/16] w-full items-center justify-center text-xs text-zinc-500">
+                  9:16
+                </div>
+              )}
+            </div>
+            {videoStreamUrl && (
+              <button
+                type="button"
+                id="expand-video-btn"
+                onClick={() => setVideoLightboxOpen(true)}
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1 rounded-lg border border-white/10 bg-[#1F1F26] px-2 text-[11px] font-medium text-zinc-200 hover:bg-[#2A2A34]"
+              >
+                <Maximize2 className="h-3 w-3" />
+                Ver grande
+              </button>
             )}
           </div>
 
@@ -866,6 +882,37 @@ export function ProjectDetailView({
         onApplyTemplate={handleApplyTemplate}
         onNotify={onNotify}
       />
+
+      {/* Fullscreen Video Lightbox Modal */}
+      {videoLightboxOpen && videoStreamUrl && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/95 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reproductor en pantalla completa"
+        >
+          <div className="mb-3 flex w-full max-w-sm items-center justify-between gap-2">
+            <p className="truncate text-sm font-semibold text-white">{title || 'Vista previa'}</p>
+            <button
+              type="button"
+              onClick={() => setVideoLightboxOpen(false)}
+              aria-label="Cerrar reproductor"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-white hover:bg-white/20"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="w-full max-w-sm overflow-hidden rounded-2xl border border-white/15 bg-black shadow-2xl">
+            <video
+              src={videoStreamUrl}
+              controls
+              autoPlay
+              playsInline
+              className="aspect-[9/16] max-h-[80vh] w-full bg-black object-contain"
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
