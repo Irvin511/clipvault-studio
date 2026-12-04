@@ -1,4 +1,5 @@
-const CACHE_NAME = 'clipvault-studio-v2';
+const CACHE_NAME = 'clipvault-studio-v3';
+const FFMPEG_CACHE = 'clipvault-ffmpeg-v1';
 const APP_SHELL = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -15,7 +16,11 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
+        Promise.all(
+          keys
+            .filter((key) => key !== CACHE_NAME && key !== FFMPEG_CACHE)
+            .map((key) => caches.delete(key))
+        )
       )
       .then(() => self.clients.claim())
   );
@@ -28,6 +33,25 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.pathname.includes('/api/')) return;
   if (url.origin !== self.location.origin) return;
+
+  // Cache-first for FFmpeg WebAssembly binaries so trimming works offline after first load
+  if (url.pathname.includes('/ffmpeg/')) {
+    event.respondWith(
+      caches.open(FFMPEG_CACHE).then((cache) =>
+        cache.match(request).then(
+          (cached) =>
+            cached ||
+            fetch(request).then((response) => {
+              if (response && response.status === 200) {
+                cache.put(request, response.clone());
+              }
+              return response;
+            })
+        )
+      )
+    );
+    return;
+  }
 
   event.respondWith(
     fetch(request)

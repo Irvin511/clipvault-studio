@@ -1,5 +1,6 @@
 const CLIENT_ID_KEY = 'clipvault_google_client_id'
 const ROOT_FOLDER_KEY = 'clipvault_drive_root_folder'
+const TOKEN_STORAGE_KEY = 'clipvault_drive_session_v1'
 const FOLDER_MIME = 'application/vnd.google-apps.folder'
 const DRIVE_SCOPES =
   'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly'
@@ -8,6 +9,53 @@ let accessToken = null
 let tokenExpiresAt = 0
 let connectedEmail = null
 let gsiLoadedPromise = null
+let silentRefreshPromise = null
+
+function hydrateSessionFromStorage() {
+  try {
+    const raw = localStorage.getItem(TOKEN_STORAGE_KEY)
+    if (!raw) return
+    const saved = JSON.parse(raw)
+    if (saved?.accessToken && saved?.tokenExpiresAt) {
+      accessToken = saved.accessToken
+      tokenExpiresAt = Number(saved.tokenExpiresAt) || 0
+    }
+    if (saved?.connectedEmail) {
+      connectedEmail = saved.connectedEmail
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+}
+
+function persistSessionToStorage() {
+  try {
+    localStorage.setItem(
+      TOKEN_STORAGE_KEY,
+      JSON.stringify({
+        accessToken,
+        tokenExpiresAt,
+        connectedEmail,
+        wasConnected: Boolean(accessToken || connectedEmail),
+      })
+    )
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getWasPreviouslyConnected() {
+  try {
+    const raw = localStorage.getItem(TOKEN_STORAGE_KEY)
+    if (!raw) return false
+    const saved = JSON.parse(raw)
+    return Boolean(saved?.wasConnected || saved?.connectedEmail)
+  } catch {
+    return false
+  }
+}
+
+hydrateSessionFromStorage()
 
 export function getStoredClientId() {
   return (localStorage.getItem(CLIENT_ID_KEY) || '').trim()
@@ -49,6 +97,7 @@ export function disconnectBrowserDrive() {
   accessToken = null
   tokenExpiresAt = 0
   connectedEmail = null
+  localStorage.removeItem(TOKEN_STORAGE_KEY)
 }
 
 function loadGsiScript() {
@@ -70,15 +119,17 @@ function loadGsiScript() {
   return gsiLoadedPromise
 }
 
-export async function connectBrowserDrive() {
+export async function connectBrowserDrive({ silent = false } = {}) {
   const clientId = getStoredClientId()
   if (!clientId) {
     throw new Error('Primero guarda tu Google OAuth Client ID en la configuración de Drive.')
   }
   await loadGsiScript()
 
+  const hadPreviousGrant = Boolean(connectedEmail || getWasPreviouslyConnected())
+
   return new Promise((resolve, reject) => {
-    const tokenClient = window.google.accounts.oauth2.initTokenClient({
+    const config = {
       client_id: clientId,
       scope: DRIVE_SCOPES,
       callback: async (resp) => {
@@ -88,20 +139,44 @@ export async function connectBrowserDrive() {
         }
         accessToken = resp.access_token
         tokenExpiresAt = Date.now() + Number(resp.expires_in || 3500) * 1000
+        persistSessionToStorage()
         try {
           const about = await driveFetchJson('/drive/v3/about?fields=user(emailAddress)')
-          connectedEmail = about?.user?.emailAddress || null
+          connectedEmail = about?.user?.emailAddress || connectedEmail
+          persistSessionToStorage()
         } catch {
-          connectedEmail = null
+          // keep previously known email if available
         }
         resolve({ connected: true, user_email: connectedEmail })
       },
       error_callback: (err) => {
         reject(new Error(err?.message || 'Se cerró la ventana de inicio de sesión de Google.'))
       },
+    }
+    if (connectedEmail) {
+      config.hint = connectedEmail
+    }
+
+    const tokenClient = window.google.accounts.oauth2.initTokenClient(config)
+    // Use prompt: '' when previously granted or silent so Google renews without repeating consent screens
+    tokenClient.requestAccessToken({
+      prompt: silent || hadPreviousGrant ? '' : 'consent',
     })
-    tokenClient.requestAccessToken({ prompt: 'consent' })
   })
+}
+
+export async function trySilentDriveReconnect() {
+  if (isBrowserDriveConnected()) return true
+  if (!getStoredClientId() || !getWasPreviouslyConnected()) return false
+  if (silentRefreshPromise) return silentRefreshPromise
+
+  silentRefreshPromise = connectBrowserDrive({ silent: true })
+    .then(() => true)
+    .catch(() => false)
+    .finally(() => {
+      silentRefreshPromise = null
+    })
+  return silentRefreshPromise
 }
 
 export function getBrowserDriveStatus() {
@@ -111,8 +186,9 @@ export function getBrowserDriveStatus() {
     standalone_mode: true,
     configured: Boolean(clientId),
     connected: isBrowserDriveConnected(),
+    previously_connected: getWasPreviouslyConnected(),
     client_id: clientId,
-    user_email: isBrowserDriveConnected() ? connectedEmail : null,
+    user_email: isBrowserDriveConnected() ? connectedEmail : connectedEmail || null,
     root_folder_name: getStoredRootFolder(),
     scopes: DRIVE_SCOPES.split(' '),
     origin,
@@ -131,15 +207,28 @@ export function getBrowserDriveStatus() {
 
 async function driveFetch(path, options = {}, baseUrl = 'https://www.googleapis.com') {
   if (!isBrowserDriveConnected()) {
-    throw new Error('Google Drive no está conectado. Pulsa "Conectar Google Drive" en la pestaña Drive.')
+    const refreshed = await trySilentDriveReconnect()
+    if (!refreshed) {
+      throw new Error('Google Drive no está conectado. Pulsa "Conectar Google Drive" en la pestaña Drive.')
+    }
   }
   const headers = new Headers(options.headers || {})
   headers.set('Authorization', `Bearer ${accessToken}`)
-  const res = await fetch(`${baseUrl}${path}`, { ...options, headers })
+  let res = await fetch(`${baseUrl}${path}`, { ...options, headers })
   if (res.status === 401) {
     accessToken = null
     tokenExpiresAt = 0
-    throw new Error('Tu sesión de Google Drive expiró. Vuelve a pulsar "Conectar Google Drive".')
+    const refreshed = await trySilentDriveReconnect()
+    if (refreshed) {
+      headers.set('Authorization', `Bearer ${accessToken}`)
+      res = await fetch(`${baseUrl}${path}`, { ...options, headers })
+    }
+  }
+  if (res.status === 401) {
+    accessToken = null
+    tokenExpiresAt = 0
+    persistSessionToStorage()
+    throw new Error('Tu sesión de Google Drive expiró. Pulsa "Conectar Google Drive" para renovarla.')
   }
   if (!res.ok) {
     const txt = await res.text().catch(() => '')
