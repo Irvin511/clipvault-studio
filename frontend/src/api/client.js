@@ -9,6 +9,7 @@ import {
   listBrowserDriveProjects,
   setStoredClientId,
   setStoredRootFolder,
+  trashBrowserDriveProject,
   updateBrowserDriveMetadata,
   uploadProjectToBrowserDrive,
 } from '../engine/browserDriveClient'
@@ -331,6 +332,15 @@ const standaloneApi = {
     return { ok: true, message: 'Video eliminado del repositorio local.' }
   },
 
+  async deleteProject(projectId) {
+    if (projectId.startsWith('pending_')) {
+      await deleteLocalProject(projectId)
+      return { ok: true, message: 'Video eliminado del dispositivo ✓' }
+    }
+    await trashBrowserDriveProject(projectId)
+    return { ok: true, message: 'Video enviado a la papelera de Google Drive ✓' }
+  },
+
   async getProjectVideoUrl(project) {
     if (!project) return null
     if (project.source === 'pending_cache' || project.id?.startsWith('pending_')) {
@@ -442,6 +452,12 @@ const backendApi = {
 
   deletePendingJob(jobId) {
     return requestJson(`/api/cache/pending/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  deleteProject(projectId) {
+    return requestJson(`/api/drive/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     })
   },

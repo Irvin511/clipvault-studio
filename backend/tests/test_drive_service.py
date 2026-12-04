@@ -302,3 +302,44 @@ def test_old_drive_metadata_without_new_fields_loads_retrocompatibly(tmp_path: P
     assert item.notas_internas is None
     assert item.video_download_url == "/api/drive/projects/legacy_123/video?download=1"
 
+
+def test_delete_published_project_local_and_drive(unconfigured_client):
+    client, _settings, tmp_path = unconfigured_client
+    sample_mp4 = tmp_path / "to_delete.mp4"
+    create_synthetic_vertical_video(sample_mp4, content_seconds=4.0, outro_seconds=2.0, width=360, height=640, fps=30)
+
+    with sample_mp4.open("rb") as fh:
+        up = client.post("/api/videos/upload", files={"file": ("to_delete.mp4", fh, "video/mp4")}).json()
+    tr = client.post("/api/trim-video", json={"video_id": up["video_id"], "cut_time": 3.9, "mode": "high_fidelity"}).json()
+    sv = client.post(
+        "/api/drive/save-project",
+        json={
+            "trimmed_video_id": tr["trimmed_video_id"],
+            "source_video_id": up["video_id"],
+            "title": "Publicado para borrar",
+            "description": "Desc",
+            "pinned_message": "Msg",
+            "status": "Publicado",
+            "original_filename": "to_delete.mp4",
+            "cut_timestamp": 3.9,
+            "original_duration": 6.0,
+            "trimmed_duration": 3.9,
+            "encoding_mode": tr["encoding_mode"],
+            "resolution": "360x640",
+            "fps": 30.0,
+        },
+    ).json()
+    job_id = sv["pending_job_id"]
+
+    # Delete local published clip
+    del_local = client.delete(f"/api/drive/projects/{job_id}")
+    assert del_local.status_code == 200
+    assert client.get("/api/drive/projects").json() == []
+
+    # Delete Drive project calls trash_project
+    with patch.object(GoogleDriveService, "trash_project", return_value=True) as mock_trash:
+        del_drive = client.delete("/api/drive/projects/drive_folder_xyz")
+        assert del_drive.status_code == 200
+        mock_trash.assert_called_once_with(folder_id="drive_folder_xyz")
+
+

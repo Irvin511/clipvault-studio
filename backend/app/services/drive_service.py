@@ -604,6 +604,19 @@ class GoogleDriveService:
         except HttpError as exc:
             raise DriveSyncError(f"Error al actualizar metadatos en Google Drive: {exc}") from exc
 
+    def trash_project(self, folder_id: str) -> bool:
+        """Move an entire project subfolder (video + metadata) to Google Drive Trash."""
+        service = self._build_client()
+        try:
+            service.files().update(
+                fileId=folder_id,
+                body={"trashed": True},
+                fields="id,trashed",
+            ).execute()
+            return True
+        except HttpError as exc:
+            raise DriveSyncError(f"Error al eliminar proyecto en Google Drive: {exc}") from exc
+
     def stream_project_video(self, folder_id: str) -> Tuple[str, Any]:
         """
         Locate video_editado.mp4 inside a Drive project folder and return

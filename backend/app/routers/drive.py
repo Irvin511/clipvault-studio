@@ -341,6 +341,28 @@ def update_project_metadata(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@router.delete("/drive/projects/{project_id}", response_model=GenericMessageResponse)
+def delete_project(
+    project_id: str,
+    drive: GoogleDriveService = Depends(_get_drive),
+    cache: LocalCacheService = Depends(_get_cache),
+) -> GenericMessageResponse:
+    """Delete a local cached project or move a Google Drive project folder to Trash."""
+    if project_id.startswith("pending_"):
+        deleted = cache.delete_pending_sync(project_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Proyecto local no encontrado.")
+        return GenericMessageResponse(ok=True, message="Video eliminado del repositorio local.")
+
+    try:
+        drive.trash_project(folder_id=project_id)
+        return GenericMessageResponse(ok=True, message="Video enviado a la papelera de Google Drive.")
+    except (DriveNotConfiguredError, DriveNotConnectedError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.get("/drive/projects/{project_id}/video")
 def get_project_video(
     project_id: str,

@@ -563,3 +563,13 @@ export async function updateBrowserDriveMetadata(folderId, payload) {
     source: 'drive',
   }
 }
+
+export async function trashBrowserDriveProject(folderId) {
+  await driveFetchJson(`/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,trashed`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trashed: true }),
+  })
+  return true
+}
+

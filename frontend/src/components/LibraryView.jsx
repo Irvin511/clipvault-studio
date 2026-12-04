@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react'
 import { api, resolveApiUrl } from '../api/client'
@@ -72,6 +73,8 @@ export function LibraryView({
   const [searchQuery, setSearchQuery] = useState('')
   const [sortBy, setSortBy] = useState('newest')
   const [retryingId, setRetryingId] = useState(null)
+  const [deleteTarget, setDeleteTarget] = useState(null) // null | { mode: 'single', item } | { mode: 'all', items }
+  const [deleting, setDeleting] = useState(false)
 
   const isPublishedView = viewMode === 'published'
   const pendingProjects = projects.filter((p) => p.source === 'pending_cache')
@@ -140,6 +143,33 @@ export function LibraryView({
     }
   }
 
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return
+    setDeleting(true)
+    try {
+      if (deleteTarget.mode === 'single') {
+        const res = await api.deleteProject(deleteTarget.item.id)
+        onNotify?.(res.message || 'Video publicado eliminado ✓', 'success')
+      } else if (deleteTarget.mode === 'all') {
+        let deletedCount = 0
+        for (const item of deleteTarget.items) {
+          await api.deleteProject(item.id)
+          deletedCount += 1
+        }
+        onNotify?.(
+          `${deletedCount} ${deletedCount === 1 ? 'video publicado eliminado' : 'videos publicados eliminados'} ✓`,
+          'success'
+        )
+      }
+      setDeleteTarget(null)
+      await onRefresh?.()
+    } catch (err) {
+      onNotify?.(err.message, 'error')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -160,14 +190,28 @@ export function LibraryView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRefresh}
-          aria-label="Actualizar repositorio"
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-white/10 bg-[#16161A] text-zinc-300 transition hover:border-white/20 hover:text-white active:scale-[0.97]"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
-        </button>
+        <div className="flex items-center gap-2">
+          {isPublishedView && displayedProjects.length > 0 && (
+            <button
+              type="button"
+              id="clear-all-published-btn"
+              onClick={() => setDeleteTarget({ mode: 'all', items: displayedProjects })}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 active:scale-[0.97]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Vaciar</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            aria-label="Actualizar repositorio"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-white/10 bg-[#16161A] text-zinc-300 transition hover:border-white/20 hover:text-white active:scale-[0.97]"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
+          </button>
+        </div>
       </div>
 
       {/* Pending Sync Retry Banner */}
@@ -397,22 +441,87 @@ export function LibraryView({
                           : `Creado: ${formatShortDate(item.created_at)}`}
                       </span>
 
-                      {isPending && (
-                        <button
-                          type="button"
-                          onClick={(e) => handleQuickRetry(e, item.pending_job_id)}
-                          className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-lg bg-orange-500/20 px-2 font-semibold text-orange-200 hover:bg-orange-500/30"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                          Sync
-                        </button>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {isPending && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleQuickRetry(e, item.pending_job_id)}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-orange-500/20 px-2 font-semibold text-orange-200 hover:bg-orange-500/30"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Sync
+                          </button>
+                        )}
+
+                        {item.status === 'Publicado' && (
+                          <button
+                            type="button"
+                            aria-label={`Eliminar ${item.title}`}
+                            title="Eliminar video publicado"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setDeleteTarget({ mode: 'single', item })
+                            }}
+                            className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-red-500/25 bg-red-500/10 text-red-300 transition hover:bg-red-500/25"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
               </article>
             )
           })}
+        </div>
+      )}
+
+      {/* Delete Published Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar eliminación"
+        >
+          <div className="w-full max-w-sm rounded-t-3xl border border-white/10 bg-[#16161A] p-5 shadow-2xl sm:rounded-3xl space-y-4">
+            <div className="space-y-1.5">
+              <h2 className="text-base font-bold text-[#F4F4F6]">
+                {deleteTarget.mode === 'all'
+                  ? `¿Eliminar ${deleteTarget.items.length} videos publicados?`
+                  : '¿Eliminar video publicado?'}
+              </h2>
+              <p className="text-xs leading-relaxed text-zinc-400">
+                {deleteTarget.mode === 'all'
+                  ? 'Los videos locales se borrarán para liberar espacio en tu dispositivo y los sincronizados en Drive se moverán a la papelera de Google Drive.'
+                  : deleteTarget.item.source === 'pending_cache'
+                    ? `"${deleteTarget.item.title}" se borrará permanentemente de tu dispositivo para liberar espacio.`
+                    : `"${deleteTarget.item.title}" se moverá a la papelera de Google Drive.`}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="min-h-[48px] rounded-xl border border-white/15 bg-[#1F1F26] text-xs font-semibold text-zinc-200 hover:bg-[#2A2A34]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                id="modal-confirm-delete-btn"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-red-500 text-xs font-bold text-white hover:bg-red-400 disabled:opacity-60"
+              >
+                {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                {deleting ? 'Eliminando…' : 'Sí, eliminar'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

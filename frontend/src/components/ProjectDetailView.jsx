@@ -55,6 +55,8 @@ export function ProjectDetailView({
   const [saving, setSaving] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [retrying, setRetrying] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [downloadedVideo, setDownloadedVideo] = useState(false)
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
 
@@ -620,12 +622,64 @@ export function ProjectDetailView({
                 type="button"
                 id="revert-publish-btn"
                 onClick={handleTogglePublish}
-                disabled={publishing}
+                disabled={publishing || deleting}
                 className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-xs font-semibold text-zinc-200 transition hover:bg-[#282832] disabled:opacity-60"
               >
                 {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
                 Revertir a "Listo para publicar"
               </button>
+
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  id="delete-published-btn"
+                  onClick={() => setConfirmDelete(true)}
+                  disabled={publishing || deleting}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-4 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-60"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Eliminar video publicado
+                </button>
+              ) : (
+                <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-3.5 space-y-2.5">
+                  <p className="text-xs leading-relaxed text-red-100">
+                    {isPending
+                      ? '¿Eliminar este video publicado de tu dispositivo? Esta acción liberará espacio y no se puede deshacer.'
+                      : '¿Mover este video publicado (carpeta + textos) a la papelera de Google Drive?'}
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      disabled={deleting}
+                      className="min-h-[44px] rounded-xl border border-white/15 bg-[#1F1F26] text-xs font-semibold text-zinc-200 hover:bg-[#2A2A34]"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      id="confirm-delete-published-btn"
+                      disabled={deleting}
+                      onClick={async () => {
+                        if (!project?.id) return
+                        setDeleting(true)
+                        try {
+                          const res = await api.deleteProject(project.id)
+                          onNotify?.(res.message || 'Video publicado eliminado ✓', 'success')
+                          onBack?.(true)
+                        } catch (err) {
+                          onNotify?.(err.message, 'error')
+                          setDeleting(false)
+                        }
+                      }}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-red-500 text-xs font-bold text-white hover:bg-red-400 disabled:opacity-60"
+                    >
+                      {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                      Sí, eliminar
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <button
