@@ -70,6 +70,7 @@ def format_metadata_txt(metadata: Dict[str, Any]) -> str:
     fecha_planeada = metadata.get("fecha_planeada")
     fecha_publicacion = metadata.get("fecha_publicacion")
     notas_internas = metadata.get("notas_internas") or ""
+    canal = metadata.get("canal") or "Sin asignar"
     description = metadata.get("description", "")
     pinned_message = metadata.get("pinned_message", "")
     original_filename = metadata.get("original_filename", "")
@@ -84,6 +85,7 @@ def format_metadata_txt(metadata: Dict[str, Any]) -> str:
         "==================================================",
         "CLIPVAULT STUDIO — METADATOS DE PUBLICACIÓN",
         "==================================================",
+        f"Canal: {canal}",
         f"Estado: {status}",
         f"Fecha de creación: {created_at}",
         f"Última actualización: {updated_at}",
@@ -564,6 +566,7 @@ class GoogleDriveService:
                 "fecha_planeada": payload.fecha_planeada or None,
                 "fecha_publicacion": published_at,
                 "notas_internas": payload.notas_internas if payload.notas_internas else None,
+                "canal": payload.canal.strip() if payload.canal else None,
                 "plataformas": plataformas,
                 "created_at": existing_meta.get("created_at") or folder.get("createdTime") or now_iso,
                 "updated_at": now_iso,
@@ -701,6 +704,7 @@ class GoogleDriveService:
             fecha_planeada=metadata.get("fecha_planeada"),
             fecha_publicacion=metadata.get("fecha_publicacion"),
             notas_internas=metadata.get("notas_internas"),
+            canal=metadata.get("canal"),
             plataformas=plataformas,
             cut_timestamp=metadata.get("cut_timestamp"),
             original_duration=metadata.get("original_duration"),

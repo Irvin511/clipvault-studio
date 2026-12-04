@@ -152,6 +152,7 @@ class LocalCacheService:
         meta["updated_at"] = now_iso
         meta["fecha_planeada"] = payload.fecha_planeada or None
         meta["notas_internas"] = payload.notas_internas if payload.notas_internas else None
+        meta["canal"] = payload.canal.strip() if payload.canal else None
         if payload.plataformas is not None:
             meta["plataformas"] = {
                 "tiktok": bool(payload.plataformas.get("tiktok", False)),
@@ -218,6 +219,7 @@ class LocalCacheService:
             fecha_planeada=meta.get("fecha_planeada"),
             fecha_publicacion=meta.get("fecha_publicacion"),
             notas_internas=meta.get("notas_internas"),
+            canal=meta.get("canal"),
             plataformas=plataformas,
             cut_timestamp=meta.get("cut_timestamp"),
             original_duration=meta.get("original_duration"),

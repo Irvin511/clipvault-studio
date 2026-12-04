@@ -94,6 +94,7 @@ function localRecordToProjectItem(rec) {
     fecha_planeada: meta.fecha_planeada || null,
     fecha_publicacion: meta.fecha_publicacion || null,
     notas_internas: meta.notas_internas || null,
+    canal: meta.canal || null,
     plataformas: normalizePlatforms(meta.plataformas),
     cut_timestamp: meta.cut_timestamp ?? null,
     original_duration: meta.original_duration ?? null,
@@ -180,6 +181,7 @@ const standaloneApi = {
       fecha_planeada: payload.fecha_planeada || null,
       fecha_publicacion: publishedAt,
       notas_internas: payload.notas_internas || null,
+      canal: payload.canal || null,
       plataformas: normalizePlatforms(payload.plataformas),
       created_at: nowIso,
       updated_at: nowIso,
@@ -298,6 +300,7 @@ const standaloneApi = {
         fecha_planeada: payload.fecha_planeada || null,
         fecha_publicacion: publishedAt,
         notas_internas: payload.notas_internas || null,
+        canal: payload.canal !== undefined ? payload.canal || null : rec.metadata?.canal || null,
         plataformas: normalizePlatforms(
           payload.plataformas !== undefined ? payload.plataformas : rec.metadata?.plataformas
         ),

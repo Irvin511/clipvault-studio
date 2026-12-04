@@ -246,6 +246,7 @@ def save_project_to_drive(
         "fecha_planeada": payload.fecha_planeada or None,
         "fecha_publicacion": published_at,
         "notas_internas": payload.notas_internas if payload.notas_internas else None,
+        "canal": payload.canal.strip() if payload.canal else None,
         "plataformas": {
             "tiktok": bool(raw_plat.get("tiktok", False)),
             "shorts": bool(raw_plat.get("shorts", False)),

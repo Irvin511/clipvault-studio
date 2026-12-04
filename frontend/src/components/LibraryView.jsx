@@ -24,7 +24,7 @@ import {
   getCompletenessInfo,
   isPlannedDueOrToday,
 } from '../utils/format'
-import { StatusBadge } from './StatusBadge'
+import { CHANNEL_OPTIONS, ChannelBadge, StatusBadge } from './StatusBadge'
 
 const REPOSITORY_FILTERS = [
   { id: 'Todos', label: 'Todos' },
@@ -74,6 +74,7 @@ export function LibraryView({
   onNotify,
 }) {
   const [searchQuery, setSearchQuery] = useState('')
+  const [channelFilter, setChannelFilter] = useState('Todos')
   const [sortBy, setSortBy] = useState('newest')
   const [retryingId, setRetryingId] = useState(null)
   const [syncAllProgress, setSyncAllProgress] = useState(null) // null | { current, total }
@@ -94,12 +95,17 @@ export function LibraryView({
         return false
       }
 
+      if (channelFilter !== 'Todos' && item.canal !== channelFilter) {
+        return false
+      }
+
       if (!q) return true
       const haystack = [
         item.title,
         item.description,
         item.pinned_message,
         item.notas_internas,
+        item.canal,
         item.fecha_planeada,
       ]
         .filter(Boolean)
@@ -132,7 +138,7 @@ export function LibraryView({
       const db = b.updated_at || b.created_at || ''
       return db.localeCompare(da)
     })
-  }, [projects, isPublishedView, statusFilter, searchQuery, sortBy])
+  }, [projects, isPublishedView, statusFilter, channelFilter, searchQuery, sortBy])
 
   const handleQuickRetry = async (e, jobId) => {
     e.stopPropagation()
@@ -344,6 +350,42 @@ export function LibraryView({
         )}
       </div>
 
+      {/* 3 Channel Quick Filter Buttons (Psicología · Ciencia Perruna · Snack Paw) */}
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Filtrar por canal">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={channelFilter === 'Todos'}
+          onClick={() => setChannelFilter('Todos')}
+          className={`min-h-[42px] rounded-xl border px-3 text-xs font-semibold transition active:scale-[0.98] ${
+            channelFilter === 'Todos'
+              ? 'border-white/30 bg-white/15 text-white'
+              : 'border-white/[0.08] bg-[#16161A] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+          }`}
+        >
+          Todos los canales
+        </button>
+        {CHANNEL_OPTIONS.map((ch) => {
+          const active = channelFilter === ch.id
+          return (
+            <button
+              key={ch.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setChannelFilter(active ? 'Todos' : ch.id)}
+              className={`min-h-[42px] rounded-xl border px-3 text-xs font-semibold transition active:scale-[0.98] ${
+                active
+                  ? ch.activeBtnClass
+                  : 'border-white/[0.08] bg-[#16161A] text-zinc-300 hover:border-white/20 hover:text-white'
+              }`}
+            >
+              {ch.label}
+            </button>
+          )
+        })}
+      </div>
+
       {/* Quick Status Filter Chips (Repositorio) */}
       {!isPublishedView && (
         <div className="flex flex-wrap gap-2" role="tablist" aria-label="Filtrar por estado">
@@ -381,11 +423,13 @@ export function LibraryView({
             <h2 className="text-base font-semibold text-[#F4F4F6]">
               {searchQuery
                 ? `Sin coincidencias para "${searchQuery}"`
-                : isPublishedView
-                  ? 'Todavía no has marcado videos como publicados'
-                  : statusFilter === 'Todos'
-                    ? 'Tu repositorio está listo para tu primer clip'
-                    : `Sin videos en "${statusFilter}"`}
+                : channelFilter !== 'Todos'
+                  ? `Sin videos en "${channelFilter}"`
+                  : isPublishedView
+                    ? 'Todavía no has marcado videos como publicados'
+                    : statusFilter === 'Todos'
+                      ? 'Tu repositorio está listo para tu primer clip'
+                      : `Sin videos en "${statusFilter}"`}
             </h2>
             <p className="mx-auto max-w-xs text-xs leading-relaxed text-zinc-400">
               {isPublishedView
@@ -393,7 +437,7 @@ export function LibraryView({
                 : 'Importa un video vertical de Gemini Notebook, recorta la cortinilla y déjalo preparado para publicar otro día.'}
             </p>
           </div>
-          {!isPublishedView && !searchQuery && (
+          {!isPublishedView && !searchQuery && channelFilter === 'Todos' && (
             <button
               type="button"
               onClick={onStartNewClip}
@@ -450,7 +494,10 @@ export function LibraryView({
                 {/* Card Body */}
                 <div className="flex min-w-0 flex-1 flex-col justify-between">
                   <div className="space-y-1.5">
-                    <StatusBadge status={item.status} pending={isPending} compact />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ChannelBadge canal={item.canal} compact />
+                      <StatusBadge status={item.status} pending={isPending} compact />
+                    </div>
                     <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-[#F4F4F6]">
                       {item.title}
                     </h3>

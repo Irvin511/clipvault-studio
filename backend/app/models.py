@@ -116,6 +116,10 @@ class ProjectMetadataPayload(BaseModel):
         default=None,
         description="Published platform checklist (tiktok, shorts, reels)",
     )
+    canal: Optional[str] = Field(
+        default=None,
+        description="Channel/brand label (e.g. Psicología, Ciencia Perruna, Snack Paw)",
+    )
 
 
 class SaveProjectRequest(ProjectMetadataPayload):
@@ -144,6 +148,7 @@ class DriveProjectItem(BaseModel):
     fecha_planeada: Optional[str] = None
     fecha_publicacion: Optional[str] = None
     notas_internas: Optional[str] = None
+    canal: Optional[str] = None
     plataformas: Dict[str, bool] = Field(
         default_factory=lambda: {"tiktok": False, "shorts": False, "reels": False}
     )

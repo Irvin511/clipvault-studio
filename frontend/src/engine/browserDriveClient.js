@@ -260,6 +260,7 @@ export function formatMetadataTxt(meta) {
     '==================================================',
     'CLIPVAULT STUDIO — METADATOS DE PUBLICACIÓN',
     '==================================================',
+    `Canal: ${meta.canal || 'Sin asignar'}`,
     `Estado: ${meta.status || 'Borrador'}`,
     `Fecha de creación: ${meta.created_at || ''}`,
     `Última actualización: ${meta.updated_at || ''}`,
@@ -425,6 +426,7 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
     fecha_planeada: cleanMeta.fecha_planeada || null,
     fecha_publicacion: cleanMeta.fecha_publicacion || null,
     notas_internas: cleanMeta.notas_internas || null,
+    canal: cleanMeta.canal || null,
     plataformas: cleanMeta.plataformas,
     cut_timestamp: cleanMeta.cut_timestamp ?? null,
     original_duration: cleanMeta.original_duration ?? null,
@@ -489,6 +491,7 @@ export async function listBrowserDriveProjects() {
       fecha_planeada: meta.fecha_planeada || null,
       fecha_publicacion: meta.fecha_publicacion || null,
       notas_internas: meta.notas_internas || null,
+      canal: meta.canal || null,
       plataformas: normalizePlatforms(meta.plataformas),
       cut_timestamp: meta.cut_timestamp ?? null,
       original_duration: meta.original_duration ?? null,
@@ -548,6 +551,7 @@ export async function updateBrowserDriveMetadata(folderId, payload) {
     fecha_planeada: payload.fecha_planeada || null,
     fecha_publicacion: publishedAt,
     notas_internas: payload.notas_internas || null,
+    canal: payload.canal !== undefined ? payload.canal || null : existing.canal || null,
     plataformas: normalizePlatforms(
       payload.plataformas !== undefined ? payload.plataformas : existing.plataformas
     ),

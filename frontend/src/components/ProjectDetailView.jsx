@@ -28,7 +28,7 @@ import {
   formatShortDate,
 } from '../utils/format'
 import { MetadataCard } from './MetadataCard'
-import { STATUS_OPTIONS, StatusBadge } from './StatusBadge'
+import { CHANNEL_OPTIONS, ChannelBadge, STATUS_OPTIONS, StatusBadge } from './StatusBadge'
 import { TemplatesModal } from './TemplatesModal'
 
 const PLATFORMS = [
@@ -74,6 +74,7 @@ export function ProjectDetailView({
   const [status, setStatus] = useState(isNew ? 'Listo para publicar' : project?.status || 'Borrador')
   const [fechaPlaneada, setFechaPlaneada] = useState(isNew ? '' : project?.fecha_planeada || '')
   const [notasInternas, setNotasInternas] = useState(isNew ? '' : project?.notas_internas || '')
+  const [canal, setCanal] = useState(isNew ? '' : project?.canal || '')
   const [plataformas, setPlataformas] = useState(() =>
     isNew ? { tiktok: false, shorts: false, reels: false } : normalizePlatforms(project?.plataformas)
   )
@@ -132,6 +133,7 @@ export function ProjectDetailView({
       status !== (project?.status || 'Borrador') ||
       (fechaPlaneada || '') !== (project?.fecha_planeada || '') ||
       (notasInternas || '') !== (project?.notas_internas || '') ||
+      (canal || '') !== (project?.canal || '') ||
       plataformas.tiktok !== origPlat.tiktok ||
       plataformas.shorts !== origPlat.shorts ||
       plataformas.reels !== origPlat.reels)
@@ -257,6 +259,7 @@ export function ProjectDetailView({
         status: nextStatus,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        canal: canal || null,
         plataformas,
         cut_timestamp: trimResult.cut_time,
         original_duration: trimResult.original_info.duration,
@@ -277,6 +280,7 @@ export function ProjectDetailView({
         status: nextStatus,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        canal: canal || null,
         plataformas,
       })
       return updated
@@ -343,6 +347,7 @@ export function ProjectDetailView({
         status,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        canal: canal || null,
         plataformas,
       })
       const res = await api.retryPendingSync(project.pending_job_id)
@@ -486,8 +491,9 @@ export function ProjectDetailView({
           </div>
 
           <div className="min-w-0 flex-1 space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <StatusBadge status={status} pending={isPending} compact />
+              <ChannelBadge canal={canal} compact />
             </div>
 
             <h1 className="line-clamp-2 text-base font-bold leading-snug text-[#F4F4F6]">
@@ -555,6 +561,47 @@ export function ProjectDetailView({
             </button>
           </div>
         )}
+      </section>
+
+      {/* Channel / Brand Selector (Psicología · Ciencia Perruna · Snack Paw) */}
+      <section className="studio-card space-y-2.5 p-4">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            ¿De qué canal es este video?
+          </span>
+          {canal && (
+            <button
+              type="button"
+              onClick={() => setCanal('')}
+              className="text-[11px] font-medium text-zinc-500 hover:text-zinc-300"
+            >
+              Quitar
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Seleccionar canal">
+          {CHANNEL_OPTIONS.map((opt) => {
+            const active = canal === opt.id
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                id={`channel-btn-${opt.id.toLowerCase().replace(/\s+/g, '-')}`}
+                onClick={() => setCanal(active ? '' : opt.id)}
+                className={`inline-flex min-h-[48px] items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-center text-xs font-semibold leading-tight transition active:scale-[0.97] ${
+                  active
+                    ? opt.activeBtnClass
+                    : 'border-white/10 bg-[#0F0F13] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                }`}
+              >
+                {active && <Check className="h-3.5 w-3.5 shrink-0 stroke-[2.5]" />}
+                <span>{opt.label}</span>
+              </button>
+            )
+          })}
+        </div>
       </section>
 
       {/* Platform Checklist (TikTok / Shorts / Reels) */}
