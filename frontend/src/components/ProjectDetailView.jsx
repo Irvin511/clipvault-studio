@@ -1,0 +1,655 @@
+import { useEffect, useState } from 'react'
+import {
+  ArrowLeft,
+  Calendar,
+  Check,
+  CheckCircle2,
+  CloudUpload,
+  Download,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Smartphone,
+  StickyNote,
+  Trash2,
+} from 'lucide-react'
+import { api, IS_STANDALONE, resolveApiUrl } from '../api/client'
+import {
+  buildCombinedMetadataText,
+  downloadTextFile,
+  formatDateTime,
+  formatShortDate,
+} from '../utils/format'
+import { MetadataCard } from './MetadataCard'
+import { STATUS_OPTIONS, StatusBadge } from './StatusBadge'
+
+function defaultTitleFromFilename(filename) {
+  if (!filename) return 'Nuevo Video Vertical'
+  return filename.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Nuevo Video Vertical'
+}
+
+export function ProjectDetailView({
+  mode, // 'create' | 'edit'
+  trimResult,
+  project,
+  driveStatus,
+  onBack,
+  onSaved,
+  onPublished,
+  onNotify,
+}) {
+  const isNew = mode === 'create'
+  const isPending = !isNew && project?.source === 'pending_cache'
+
+  const [title, setTitle] = useState(
+    isNew ? defaultTitleFromFilename(trimResult?.original_filename) : project?.title || ''
+  )
+  const [description, setDescription] = useState(isNew ? '' : project?.description || '')
+  const [pinnedMessage, setPinnedMessage] = useState(isNew ? '' : project?.pinned_message || '')
+  const [status, setStatus] = useState(isNew ? 'Listo para publicar' : project?.status || 'Borrador')
+  const [fechaPlaneada, setFechaPlaneada] = useState(isNew ? '' : project?.fecha_planeada || '')
+  const [notasInternas, setNotasInternas] = useState(isNew ? '' : project?.notas_internas || '')
+
+  const [saving, setSaving] = useState(false)
+  const [publishing, setPublishing] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [downloadedVideo, setDownloadedVideo] = useState(false)
+  const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
+
+  // Session copy tracking for "Modo Publicar" (1-minute workflow)
+  const [sessionCopied, setSessionCopied] = useState({
+    title: false,
+    description: false,
+    pinned: false,
+  })
+
+  useEffect(() => {
+    if (isNew || !IS_STANDALONE || !project) return undefined
+    let active = true
+    let createdBlobUrl = null
+    api
+      .getProjectVideoUrl(project)
+      .then((url) => {
+        if (!active) {
+          if (url?.startsWith('blob:')) URL.revokeObjectURL(url)
+          return
+        }
+        createdBlobUrl = url
+        setResolvedStandaloneUrl(url)
+      })
+      .catch(() => {
+        if (active) setResolvedStandaloneUrl(null)
+      })
+    return () => {
+      active = false
+      if (createdBlobUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(createdBlobUrl)
+      }
+    }
+  }, [isNew, project])
+
+  const copiedCount = Object.values(sessionCopied).filter(Boolean).length
+
+  const hasUnsavedChanges =
+    !isNew &&
+    (title !== (project?.title || '') ||
+      description !== (project?.description || '') ||
+      pinnedMessage !== (project?.pinned_message || '') ||
+      status !== (project?.status || 'Borrador') ||
+      (fechaPlaneada || '') !== (project?.fecha_planeada || '') ||
+      (notasInternas || '') !== (project?.notas_internas || ''))
+
+  const videoStreamUrl = isNew
+    ? resolveApiUrl(trimResult?.stream_url)
+    : IS_STANDALONE
+      ? resolvedStandaloneUrl || ''
+      : resolveApiUrl(project?.video_stream_url || (isPending ? `/api/drive/projects/${project.id}/video` : ''))
+
+  const videoDownloadUrl = isNew
+    ? resolveApiUrl(trimResult?.stream_url)
+    : IS_STANDALONE
+      ? resolvedStandaloneUrl || ''
+      : resolveApiUrl(
+          project?.video_download_url ||
+            (project?.id ? `/api/drive/projects/${project.id}/video?download=1` : '')
+        )
+
+  const handleDownloadVideoToPhone = async () => {
+    let targetUrl = videoDownloadUrl
+    if (!targetUrl && IS_STANDALONE && project) {
+      try {
+        targetUrl = await api.getProjectVideoUrl(project)
+        setResolvedStandaloneUrl(targetUrl)
+      } catch (err) {
+        onNotify?.(err.message || 'No se pudo preparar el video para descargar.', 'error')
+        return
+      }
+    }
+    if (!targetUrl) {
+      onNotify?.('No hay video disponible para descargar.', 'error')
+      return
+    }
+    const safeSlug = (title || 'video_editado').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 48)
+    const link = document.createElement('a')
+    link.href = targetUrl
+    link.download = `${safeSlug}.mp4`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+
+    setDownloadedVideo(true)
+    onNotify?.('Descargando video_editado.mp4 al dispositivo ✓', 'success')
+    setTimeout(() => setDownloadedVideo(false), 2600)
+  }
+
+  const handleExportAllTxt = () => {
+    const content = buildCombinedMetadataText({
+      title,
+      description,
+      pinnedMessage,
+      status,
+      fechaPlaneada: fechaPlaneada || null,
+      notasInternas: notasInternas || null,
+    })
+    const safeName = (title || 'metadatos').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40)
+    downloadTextFile(`${safeName}_metadatos.txt`, content)
+    onNotify?.('Los 3 bloques exportados en metadatos.txt', 'info')
+  }
+
+  const persistMetadata = async (nextStatus = status) => {
+    const cleanTitle = title.trim()
+    if (!cleanTitle) {
+      onNotify?.('Agrega un Título antes de guardar.', 'error')
+      return null
+    }
+    if (isNew && trimResult) {
+      const res = await api.saveProject({
+        trimmed_video_id: trimResult.trimmed_video_id,
+        source_video_id: trimResult.source_video_id,
+        original_filename: trimResult.original_filename,
+        title: cleanTitle,
+        description,
+        pinned_message: pinnedMessage,
+        status: nextStatus,
+        fecha_planeada: fechaPlaneada || null,
+        notas_internas: notasInternas.trim() || null,
+        cut_timestamp: trimResult.cut_time,
+        original_duration: trimResult.original_info.duration,
+        trimmed_duration: trimResult.trimmed_info.duration,
+        encoding_mode: trimResult.encoding_mode,
+        resolution: `${trimResult.trimmed_info.width}x${trimResult.trimmed_info.height}`,
+        fps: trimResult.trimmed_info.fps,
+        root_folder_name: driveStatus?.root_folder_name,
+      })
+      onNotify?.(res.message, res.synced ? 'success' : 'info')
+      return res.project
+    }
+    if (project) {
+      const updated = await api.updateProjectMetadata(project.id, {
+        title: cleanTitle,
+        description,
+        pinned_message: pinnedMessage,
+        status: nextStatus,
+        fecha_planeada: fechaPlaneada || null,
+        notas_internas: notasInternas.trim() || null,
+      })
+      return updated
+    }
+    return null
+  }
+
+  const handleSave = async () => {
+    setSaving(true)
+    try {
+      const saved = await persistMetadata(status)
+      if (saved) {
+        if (!isNew) {
+          onNotify?.(
+            isPending
+              ? 'Cambios guardados en caché temporal ✓'
+              : 'metadatos.json y metadatos.txt actualizados en Drive ✓',
+            'success'
+          )
+        }
+        onSaved?.(saved)
+      }
+    } catch (err) {
+      onNotify?.(err.message, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleTogglePublish = async () => {
+    const targetStatus = status === 'Publicado' ? 'Listo para publicar' : 'Publicado'
+    setPublishing(true)
+    try {
+      const updated = await persistMetadata(targetStatus)
+      if (updated) {
+        setStatus(updated.status)
+        if (targetStatus === 'Publicado') {
+          onNotify?.('Video marcado como Publicado ✓ Movido a Publicados.', 'success')
+          onPublished?.(updated)
+        } else {
+          onNotify?.('Revertido a "Listo para publicar" ✓', 'info')
+          onSaved?.(updated)
+        }
+      }
+    } catch (err) {
+      onNotify?.(err.message, 'error')
+    } finally {
+      setPublishing(false)
+    }
+  }
+
+  const handleRetrySync = async () => {
+    if (!project?.pending_job_id) return
+    setRetrying(true)
+    try {
+      await api.updateProjectMetadata(project.id, {
+        title: title.trim() || project.title,
+        description,
+        pinned_message: pinnedMessage,
+        status,
+        fecha_planeada: fechaPlaneada || null,
+        notas_internas: notasInternas.trim() || null,
+      })
+      const res = await api.retryPendingSync(project.pending_job_id)
+      onNotify?.(res.message, res.synced ? 'success' : 'error')
+      if (res.synced) {
+        onSaved?.(res.project)
+      }
+    } catch (err) {
+      onNotify?.(err.message, 'error')
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  const handleDeletePending = async () => {
+    if (!project?.pending_job_id) return
+    try {
+      await api.deletePendingJob(project.pending_job_id)
+      onNotify?.('Borrador temporal eliminado.', 'info')
+      onBack?.(true)
+    } catch (err) {
+      onNotify?.(err.message, 'error')
+    }
+  }
+
+  const trimmedDur = isNew ? trimResult?.trimmed_info?.duration : project?.trimmed_duration
+  const origDur = isNew ? trimResult?.original_info?.duration : project?.original_duration
+  const resolution = isNew
+    ? `${trimResult?.trimmed_info?.width}×${trimResult?.trimmed_info?.height}`
+    : project?.resolution
+  const fps = isNew ? trimResult?.trimmed_info?.fps : project?.fps
+
+  return (
+    <div className="space-y-4">
+      {/* Top Action Header */}
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => onBack?.(false)}
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#16161A] px-3.5 text-sm font-medium text-zinc-200 transition hover:bg-[#1F1F26]"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Volver
+        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            id="export-all-txt-btn"
+            onClick={handleExportAllTxt}
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#16161A] px-3 text-xs font-medium text-zinc-200 transition hover:bg-[#1F1F26]"
+          >
+            <Download className="h-4 w-4 text-zinc-400" />
+            <span>3 textos .txt</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Pending Sync Retry Alert */}
+      {isPending && (
+        <div className="rounded-2xl border border-orange-500/35 bg-orange-500/10 p-4 space-y-3">
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-orange-100">
+              Guardado en caché temporal (pendiente de subir a Google Drive)
+            </p>
+            {project?.sync_error && (
+              <p className="text-xs leading-relaxed text-orange-200/80">{project.sync_error}</p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              id="retry-sync-btn"
+              onClick={handleRetrySync}
+              disabled={retrying}
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] transition hover:bg-emerald-400 disabled:opacity-60"
+            >
+              {retrying ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              Reintentar sincronización
+            </button>
+            <button
+              type="button"
+              onClick={handleDeletePending}
+              aria-label="Eliminar borrador local"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-red-500/30 bg-red-500/10 px-3 text-red-200 hover:bg-red-500/20"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 1 OF MODO PUBLICAR: Compact Player + Prominent Download to Phone CTA */}
+      <section className="studio-card space-y-4 p-4">
+        <div className="flex items-start gap-3.5">
+          <div className="w-[104px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black">
+            {videoStreamUrl ? (
+              <video
+                src={videoStreamUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="aspect-[9/16] w-full bg-black object-contain"
+              />
+            ) : (
+              <div className="flex aspect-[9/16] w-full items-center justify-center text-xs text-zinc-500">
+                9:16
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge status={status} pending={isPending} compact />
+            </div>
+
+            <h1 className="line-clamp-2 text-base font-bold leading-snug text-[#F4F4F6]">
+              {title || 'Sin título'}
+            </h1>
+
+            <p className="font-mono-code text-xs text-zinc-400">
+              {trimmedDur != null ? `${Number(trimmedDur).toFixed(2)}s` : '—'}
+              {origDur != null ? ` (de ${Number(origDur).toFixed(2)}s)` : ''}
+              {resolution ? ` · ${resolution}` : ''}
+              {fps ? ` · ${fps} fps` : ''}
+            </p>
+
+            {!isNew && project?.created_at && (
+              <p className="text-[11px] text-zinc-500">
+                Creado: {formatShortDate(project.created_at)}
+              </p>
+            )}
+
+            {project?.folder_web_view_link && (
+              <a
+                href={project.folder_web_view_link}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:underline"
+              >
+                Ver carpeta en Drive
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+          </div>
+        </div>
+
+        {/* Prominent 1-Tap Video Download for Mobile Publishing */}
+        {!isNew && (
+          <button
+            type="button"
+            id="download-video-mobile-btn"
+            onClick={handleDownloadVideoToPhone}
+            className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99]"
+          >
+            {downloadedVideo ? (
+              <>
+                <Check className="h-4 w-4 stroke-[2.5]" />
+                Descargando video_editado.mp4 ✓
+              </>
+            ) : (
+              <>
+                <Smartphone className="h-4 w-4" />
+                Descargar video al celular (.mp4)
+              </>
+            )}
+          </button>
+        )}
+      </section>
+
+      {/* Session Copy Progress Bar (Modo Publicar) */}
+      {!isNew && (
+        <div className="studio-card flex items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[#F4F4F6]">Modo Publicar · Rutina rápida</p>
+            <p className="text-[11px] text-zinc-400">
+              {copiedCount === 3
+                ? '¡Listo! Ya copiaste los 3 textos en esta sesión.'
+                : `${copiedCount}/3 textos copiados en esta sesión`}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {['title', 'description', 'pinned'].map((key) => (
+              <span
+                key={key}
+                className={`h-2.5 w-7 rounded-full transition-colors ${
+                  sessionCopied[key] ? 'bg-emerald-400' : 'bg-white/10'
+                }`}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* STEP 2 OF MODO PUBLICAR: The 3 Dark Mode Cards */}
+      <MetadataCard
+        id="card-title"
+        label="Título"
+        value={title}
+        onChange={setTitle}
+        placeholder="Ej. El secreto de Gemini Notebook en 45 segundos"
+        downloadFilename="titulo.txt"
+        onCopied={onNotify}
+        copiedInSession={sessionCopied.title}
+        onMarkSessionCopied={() => setSessionCopied((prev) => ({ ...prev, title: true }))}
+        defaultEditing={isNew}
+      />
+
+      <MetadataCard
+        id="card-description"
+        label="Descripción"
+        value={description}
+        onChange={setDescription}
+        multiline
+        rows={5}
+        placeholder={'Escribe tu descripción aquí…\n\nPreserva saltos de línea, emojis ✨ y #hashtags'}
+        downloadFilename="descripcion.txt"
+        onCopied={onNotify}
+        copiedInSession={sessionCopied.description}
+        onMarkSessionCopied={() => setSessionCopied((prev) => ({ ...prev, description: true }))}
+        defaultEditing={isNew}
+      />
+
+      <MetadataCard
+        id="card-pinned"
+        label="Mensaje fijado"
+        value={pinnedMessage}
+        onChange={setPinnedMessage}
+        multiline
+        rows={3}
+        placeholder="Ej. 👇 Descarga la guía completa aquí: https://…"
+        downloadFilename="mensaje_fijado.txt"
+        onCopied={onNotify}
+        copiedInSession={sessionCopied.pinned}
+        onMarkSessionCopied={() => setSessionCopied((prev) => ({ ...prev, pinned: true }))}
+        defaultEditing={isNew}
+      />
+
+      {/* Planning Date, Status & Internal Notes */}
+      <section className="studio-card space-y-4 p-4 sm:p-5">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="planned-date-input"
+              className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400"
+            >
+              <Calendar className="h-3.5 w-3.5 text-emerald-400" />
+              Fecha planeada (opcional)
+            </label>
+            <div className="mt-2 flex items-center gap-2">
+              <input
+                id="planned-date-input"
+                type="date"
+                value={fechaPlaneada}
+                onChange={(e) => setFechaPlaneada(e.target.value)}
+                className="min-h-[46px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3 text-sm text-[#F4F4F6] focus:border-emerald-500/50 focus:outline-none"
+              />
+              {fechaPlaneada && (
+                <button
+                  type="button"
+                  onClick={() => setFechaPlaneada('')}
+                  className="min-h-[46px] rounded-xl border border-white/10 bg-[#1F1F25] px-3 text-xs text-zinc-300 hover:text-white"
+                >
+                  Limpiar
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <span className="block text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Estado
+            </span>
+            <div className="mt-2 grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Estado de publicación">
+              {STATUS_OPTIONS.map((opt) => {
+                const active = status === opt
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setStatus(opt)}
+                    className={`min-h-[46px] rounded-xl border px-1.5 py-1.5 text-[11px] font-semibold leading-tight transition ${
+                      active
+                        ? 'border-emerald-500 bg-emerald-500 text-[#04140D]'
+                        : 'border-white/10 bg-[#0F0F13] text-zinc-300 hover:border-white/20 hover:text-white'
+                    }`}
+                  >
+                    {opt === 'Listo para publicar' ? 'Listo' : opt}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label
+            htmlFor="internal-notes-input"
+            className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400"
+          >
+            <StickyNote className="h-3.5 w-3.5 text-zinc-400" />
+            Notas internas (opcional)
+          </label>
+          <textarea
+            id="internal-notes-input"
+            rows={2}
+            value={notasInternas}
+            onChange={(e) => setNotasInternas(e.target.value)}
+            placeholder="Ej. Subir a las 19:00 en Reels y Shorts con audio tendencia…"
+            className="mt-2 w-full resize-y rounded-xl border border-white/10 bg-[#0F0F13] px-3.5 py-2.5 text-sm text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
+          />
+        </div>
+
+        {/* Save Metadata / New Project Button */}
+        {(isNew || hasUnsavedChanges) && (
+          <button
+            type="button"
+            id="save-project-btn"
+            onClick={handleSave}
+            disabled={saving}
+            className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#F4F4F6] px-5 text-sm font-bold text-[#0B0B0D] transition hover:bg-white active:scale-[0.99] disabled:opacity-60"
+          >
+            {saving ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {isNew ? 'Guardando video y metadatos…' : 'Sincronizando cambios…'}
+              </>
+            ) : isNew ? (
+              <>
+                <CloudUpload className="h-4 w-4" />
+                {driveStatus?.connected
+                  ? `Guardar en Repositorio Drive (${driveStatus.root_folder_name}/)`
+                  : 'Guardar en Repositorio (caché temporal)'}
+              </>
+            ) : (
+              <>
+                <Save className="h-4 w-4" />
+                {isPending ? 'Guardar cambios en caché' : 'Guardar cambios en Drive (sin resubir video)'}
+              </>
+            )}
+          </button>
+        )}
+      </section>
+
+      {/* STEP 3 OF MODO PUBLICAR: Closing Action ("Marcar como Publicado" / Revert) */}
+      {!isNew && (
+        <section className="studio-card space-y-3 p-4 sm:p-5">
+          {status === 'Publicado' ? (
+            <>
+              <div className="flex items-center gap-2.5 text-emerald-300">
+                <CheckCircle2 className="h-5 w-5 shrink-0" />
+                <div>
+                  <p className="text-sm font-semibold">Publicado y archivado</p>
+                  <p className="text-xs text-zinc-400">
+                    {project?.fecha_publicacion
+                      ? `Registrado el ${formatDateTime(project.fecha_publicacion)}`
+                      : 'Archivado en la pestaña Publicados'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="revert-publish-btn"
+                onClick={handleTogglePublish}
+                disabled={publishing}
+                className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-xs font-semibold text-zinc-200 transition hover:bg-[#282832] disabled:opacity-60"
+              >
+                {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                Revertir a "Listo para publicar"
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              id="mark-published-btn"
+              onClick={handleTogglePublish}
+              disabled={publishing}
+              className="inline-flex min-h-[54px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400 active:scale-[0.99] disabled:opacity-60"
+            >
+              {publishing ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Actualizando estado…
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-5 w-5" />
+                  Marcar como Publicado
+                </>
+              )}
+            </button>
+          )}
+        </section>
+      )}
+    </div>
+  )
+}

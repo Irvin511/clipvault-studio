@@ -1,0 +1,309 @@
+import { useCallback, useEffect, useState } from 'react'
+import { CheckCircle2, Download, FolderKanban, Plus } from 'lucide-react'
+import { api } from './api/client'
+import { DriveBrowserModal } from './components/DriveBrowserModal'
+import { DriveSettingsSheet } from './components/DriveSettingsSheet'
+import { LibraryView } from './components/LibraryView'
+import { ProjectDetailView } from './components/ProjectDetailView'
+import { Toast } from './components/Toast'
+import { VideoTrimmerView } from './components/VideoTrimmerView'
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('repository') // repository | studio | published | settings
+  const [detailState, setDetailState] = useState(null) // { mode: 'create', trimResult } | { mode: 'edit', project }
+  const [driveStatus, setDriveStatus] = useState(null)
+  const [projects, setProjects] = useState([])
+  const [loadingProjects, setLoadingProjects] = useState(true)
+  const [statusFilter, setStatusFilter] = useState('Todos')
+  const [driveBrowserOpen, setDriveBrowserOpen] = useState(false)
+  const [driveImportedVideo, setDriveImportedVideo] = useState(null)
+  const [toast, setToast] = useState(null)
+  const [installPrompt, setInstallPrompt] = useState(null)
+
+  const showToast = useCallback((message, type = 'success') => {
+    setToast({ message, type, id: Date.now() })
+  }, [])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), 3200)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const loadDriveStatus = useCallback(async () => {
+    try {
+      const status = await api.getDriveStatus()
+      setDriveStatus(status)
+    } catch {
+      // Backend might be starting up
+    }
+  }, [])
+
+  const loadProjects = useCallback(async () => {
+    setLoadingProjects(true)
+    try {
+      const list = await api.listProjects()
+      setProjects(list)
+    } catch (err) {
+      showToast(err.message, 'error')
+    } finally {
+      setLoadingProjects(false)
+    }
+  }, [showToast])
+
+  useEffect(() => {
+    loadDriveStatus()
+    loadProjects()
+  }, [loadDriveStatus, loadProjects])
+
+  // Detect OAuth redirect feedback in URL query parameters
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('drive') === 'connected') {
+      showToast('Google Drive conectado correctamente ✓', 'success')
+      loadDriveStatus()
+      loadProjects()
+      window.history.replaceState({}, '', window.location.pathname)
+    } else if (params.get('drive_error')) {
+      showToast(`Error de conexión con Drive: ${params.get('drive_error')}`, 'error')
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+  }, [loadDriveStatus, loadProjects, showToast])
+
+  // PWA install prompt support
+  useEffect(() => {
+    const handler = (e) => {
+      e.preventDefault()
+      setInstallPrompt(e)
+    }
+    window.addEventListener('beforeinstallprompt', handler)
+    return () => window.removeEventListener('beforeinstallprompt', handler)
+  }, [])
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return
+    installPrompt.prompt()
+    await installPrompt.userChoice
+    setInstallPrompt(null)
+  }
+
+  const switchTab = (tab) => {
+    setDetailState(null)
+    setActiveTab(tab)
+  }
+
+  const handleDriveVideoSelected = (uploaded) => {
+    setDetailState(null)
+    setActiveTab('studio')
+    setDriveImportedVideo(uploaded)
+  }
+
+  const publishedCount = projects.filter((p) => p.status === 'Publicado').length
+
+  return (
+    <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F6] flex flex-col">
+      {/* Sticky Minimal Top Header */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0B0D]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-2xl items-center justify-between px-4">
+          <button
+            type="button"
+            onClick={() => switchTab('repository')}
+            className="flex items-center gap-2.5 text-left"
+          >
+            <img
+              src="./icons/icon-192.png"
+              alt="ClipVault Studio"
+              className="h-8 w-8 rounded-lg border border-white/10"
+            />
+            <div>
+              <span className="font-display block text-sm font-bold tracking-tight text-[#F4F4F6]">
+                ClipVault Studio
+              </span>
+              <span className="block text-[11px] text-zinc-500">Repositorio 9:16</span>
+            </div>
+          </button>
+
+          <div className="flex items-center gap-2">
+            {installPrompt && (
+              <button
+                type="button"
+                onClick={handleInstallPwa}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#16161A] px-3 text-xs font-medium text-zinc-200 hover:bg-[#202028]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Instalar
+              </button>
+            )}
+
+            <button
+              type="button"
+              id="header-drive-btn"
+              onClick={() => switchTab('settings')}
+              className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl border px-3 text-xs font-semibold transition ${
+                activeTab === 'settings' && !detailState
+                  ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
+                  : 'border-white/10 bg-[#16161A] text-zinc-200 hover:border-white/20'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  driveStatus?.connected
+                    ? 'bg-emerald-400'
+                    : driveStatus?.configured
+                      ? 'bg-amber-400'
+                      : 'bg-zinc-500'
+                }`}
+              />
+              <span>{driveStatus?.connected ? 'Drive OK' : 'Drive'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Responsive Content Container */}
+      <main className="mx-auto w-full max-w-2xl flex-1 px-4 pb-28 pt-5">
+        {detailState ? (
+          <ProjectDetailView
+            mode={detailState.mode}
+            trimResult={detailState.trimResult}
+            project={detailState.project}
+            driveStatus={driveStatus}
+            onBack={(shouldRefresh) => {
+              setDetailState(null)
+              if (shouldRefresh) loadProjects()
+            }}
+            onSaved={(savedProject) => {
+              loadProjects()
+              setDetailState({ mode: 'edit', project: savedProject })
+            }}
+            onPublished={() => {
+              loadProjects()
+              setDetailState(null)
+              setActiveTab('published')
+            }}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'repository' ? (
+          <LibraryView
+            viewMode="repository"
+            projects={projects}
+            loading={loadingProjects}
+            statusFilter={statusFilter}
+            onStatusFilterChange={setStatusFilter}
+            onSelectProject={(project) => setDetailState({ mode: 'edit', project })}
+            onStartNewClip={() => switchTab('studio')}
+            onRefresh={loadProjects}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'published' ? (
+          <LibraryView
+            viewMode="published"
+            projects={projects}
+            loading={loadingProjects}
+            statusFilter="Publicado"
+            onStatusFilterChange={setStatusFilter}
+            onSelectProject={(project) => setDetailState({ mode: 'edit', project })}
+            onStartNewClip={() => switchTab('studio')}
+            onRefresh={loadProjects}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'studio' ? (
+          <VideoTrimmerView
+            onOpenDriveBrowser={() => setDriveBrowserOpen(true)}
+            externalVideo={driveImportedVideo}
+            onClearExternalVideo={() => setDriveImportedVideo(null)}
+            onProceedToMetadata={(trimResult) => setDetailState({ mode: 'create', trimResult })}
+            onNotify={showToast}
+          />
+        ) : (
+          <DriveSettingsSheet
+            driveStatus={driveStatus}
+            onRefreshStatus={async () => {
+              await loadDriveStatus()
+              await loadProjects()
+            }}
+            onNotify={showToast}
+          />
+        )}
+      </main>
+
+      {/* Mobile-First Fixed 3-Tab Bottom Navigation Bar: Repositorio | + Nuevo | Publicados */}
+      <nav
+        aria-label="Navegación principal"
+        className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.08] bg-[#101014]/95 backdrop-blur-md"
+      >
+        <div className="mx-auto grid max-w-2xl grid-cols-3 items-center px-3 pt-1.5">
+          {/* Tab 1: Repositorio */}
+          <button
+            type="button"
+            id="nav-repository"
+            onClick={() => switchTab('repository')}
+            className={`flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl transition ${
+              !detailState && activeTab === 'repository'
+                ? 'text-emerald-400'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <FolderKanban
+              className={`h-5 w-5 ${!detailState && activeTab === 'repository' ? 'stroke-[2.3]' : 'stroke-[1.8]'}`}
+            />
+            <span className="text-[11px] font-semibold">Repositorio</span>
+          </button>
+
+          {/* Tab 2: Highlighted Central + Nuevo */}
+          <div className="flex justify-center">
+            <button
+              type="button"
+              id="nav-studio"
+              onClick={() => switchTab('studio')}
+              className={`inline-flex min-h-[46px] min-w-[116px] items-center justify-center gap-1.5 rounded-2xl px-4 text-xs font-bold transition active:scale-[0.97] ${
+                !detailState && activeTab === 'studio'
+                  ? 'bg-emerald-400 text-[#04140D] shadow-lg shadow-emerald-950/60'
+                  : 'bg-emerald-500 text-[#04140D] shadow-md shadow-emerald-950/50 hover:bg-emerald-400'
+              }`}
+            >
+              <Plus className="h-4 w-4 stroke-[2.6]" />
+              <span>Nuevo</span>
+            </button>
+          </div>
+
+          {/* Tab 3: Publicados */}
+          <button
+            type="button"
+            id="nav-published"
+            onClick={() => switchTab('published')}
+            className={`relative flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-2xl transition ${
+              !detailState && activeTab === 'published'
+                ? 'text-emerald-400'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <div className="relative">
+              <CheckCircle2
+                className={`h-5 w-5 ${!detailState && activeTab === 'published' ? 'stroke-[2.3]' : 'stroke-[1.8]'}`}
+              />
+              {publishedCount > 0 && (
+                <span className="font-mono-code absolute -right-3 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500/20 px-1 text-[10px] font-bold text-emerald-300">
+                  {publishedCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-semibold">Publicados</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Google Drive Folder / Video Browser Modal */}
+      <DriveBrowserModal
+        open={driveBrowserOpen}
+        onClose={() => setDriveBrowserOpen(false)}
+        onSelectVideo={handleDriveVideoSelected}
+        driveStatus={driveStatus}
+        onOpenSettings={() => switchTab('settings')}
+      />
+
+      {/* Toast Feedback */}
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
+    </div>
+  )
+}
