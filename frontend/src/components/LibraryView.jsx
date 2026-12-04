@@ -2,8 +2,10 @@ import { useMemo, useState } from 'react'
 import {
   ArrowUpDown,
   CalendarClock,
+  Check,
   CheckCircle2,
   CloudOff,
+  CloudUpload,
   Film,
   Loader2,
   Plus,
@@ -15,6 +17,7 @@ import {
 } from 'lucide-react'
 import { api, resolveApiUrl } from '../api/client'
 import {
+  formatBytes,
   formatDateTime,
   formatPlannedDate,
   formatShortDate,
@@ -73,11 +76,13 @@ export function LibraryView({
   const [searchQuery, setSearchQuery] = useState('')
   const [sortBy, setSortBy] = useState('newest')
   const [retryingId, setRetryingId] = useState(null)
+  const [syncAllProgress, setSyncAllProgress] = useState(null) // null | { current, total }
   const [deleteTarget, setDeleteTarget] = useState(null) // null | { mode: 'single', item } | { mode: 'all', items }
   const [deleting, setDeleting] = useState(false)
 
   const isPublishedView = viewMode === 'published'
   const pendingProjects = projects.filter((p) => p.source === 'pending_cache')
+  const pendingLocalBytes = pendingProjects.reduce((sum, p) => sum + (p.local_size_bytes || 0), 0)
 
   const displayedProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -140,6 +145,38 @@ export function LibraryView({
       onNotify?.(err.message, 'error')
     } finally {
       setRetryingId(null)
+    }
+  }
+
+  const handleSyncAllPending = async () => {
+    if (pendingProjects.length === 0 || syncAllProgress) return
+    const total = pendingProjects.length
+    let syncedCount = 0
+    let lastError = null
+
+    for (let i = 0; i < total; i += 1) {
+      const item = pendingProjects[i]
+      setSyncAllProgress({ current: i + 1, total })
+      try {
+        const res = await api.retryPendingSync(item.pending_job_id)
+        if (res.synced) {
+          syncedCount += 1
+        } else {
+          lastError = res.error || res.message
+        }
+      } catch (err) {
+        lastError = err.message
+      }
+    }
+
+    setSyncAllProgress(null)
+    await onRefresh?.()
+    if (syncedCount === total) {
+      onNotify?.(`${syncedCount}/${total} videos sincronizados a Google Drive y espacio liberado ✓`, 'success')
+    } else if (syncedCount > 0) {
+      onNotify?.(`Se sincronizaron ${syncedCount}/${total} videos. Error pendiente: ${lastError}`, 'info')
+    } else {
+      onNotify?.(lastError || 'No se pudo sincronizar con Google Drive. Conecta Drive primero.', 'error')
     }
   }
 
@@ -214,34 +251,47 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* Pending Sync Retry Banner */}
+      {/* Pending Sync Retry Banner + Storage Meter + Sync All */}
       {!isPublishedView && pendingProjects.length > 0 && (
-        <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <CloudOff className="h-5 w-5 shrink-0 text-orange-300" />
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-orange-100">
-                  {pendingProjects.length}{' '}
-                  {pendingProjects.length === 1
-                    ? 'video pendiente de sincronizar'
-                    : 'videos pendientes de sincronizar'}
-                </p>
-                <p className="text-xs text-orange-200/75">
-                  Guardados en caché temporal hasta conectar con Google Drive.
-                </p>
-              </div>
+        <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-4 space-y-3">
+          <div className="flex items-start gap-2.5">
+            <CloudOff className="mt-0.5 h-5 w-5 shrink-0 text-orange-300" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-semibold text-orange-100">
+                {pendingProjects.length}{' '}
+                {pendingProjects.length === 1
+                  ? 'video local pendiente de subir a Drive'
+                  : 'videos locales pendientes de subir a Drive'}
+              </p>
+              <p className="text-xs text-orange-200/75">
+                {pendingLocalBytes > 0
+                  ? `Espacio en dispositivo: ${formatBytes(pendingLocalBytes)} · Se libera al sincronizar.`
+                  : 'Protegidos en caché temporal hasta sincronizar con Google Drive.'}
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={(e) => handleQuickRetry(e, pendingProjects[0].pending_job_id)}
-              disabled={retryingId !== null}
-              className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-bold text-[#04140D] hover:bg-emerald-400 disabled:opacity-60"
-            >
-              {retryingId ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              Reintentar
-            </button>
           </div>
+
+          <button
+            type="button"
+            id="sync-all-pending-btn"
+            onClick={handleSyncAllPending}
+            disabled={syncAllProgress !== null || retryingId !== null}
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] transition hover:bg-emerald-400 disabled:opacity-60"
+          >
+            {syncAllProgress ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Sincronizando {syncAllProgress.current} de {syncAllProgress.total} a Drive…
+              </>
+            ) : (
+              <>
+                <CloudUpload className="h-4 w-4" />
+                {pendingProjects.length === 1
+                  ? 'Sincronizar pendiente a Drive'
+                  : `Sincronizar todos (${pendingProjects.length}) a Drive`}
+              </>
+            )}
+          </button>
         </div>
       )}
 
@@ -432,6 +482,20 @@ export function LibraryView({
                           Plan: {plannedLabel}
                         </span>
                       )}
+
+                      {item.plataformas &&
+                        (item.plataformas.tiktok || item.plataformas.shorts || item.plataformas.reels) && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            <Check className="h-3 w-3" />
+                            {[
+                              item.plataformas.tiktok && 'TikTok',
+                              item.plataformas.shorts && 'Shorts',
+                              item.plataformas.reels && 'Reels',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                        )}
                     </div>
 
                     <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">

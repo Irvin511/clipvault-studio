@@ -152,6 +152,12 @@ class LocalCacheService:
         meta["updated_at"] = now_iso
         meta["fecha_planeada"] = payload.fecha_planeada or None
         meta["notas_internas"] = payload.notas_internas if payload.notas_internas else None
+        if payload.plataformas is not None:
+            meta["plataformas"] = {
+                "tiktok": bool(payload.plataformas.get("tiktok", False)),
+                "shorts": bool(payload.plataformas.get("shorts", False)),
+                "reels": bool(payload.plataformas.get("reels", False)),
+            }
 
         if payload.status == ProjectStatus.PUBLISHED:
             if payload.fecha_publicacion:
@@ -192,6 +198,13 @@ class LocalCacheService:
         except ValueError:
             status = ProjectStatus.DRAFT
 
+        raw_plat = meta.get("plataformas") or {}
+        plataformas = {
+            "tiktok": bool(raw_plat.get("tiktok", False)),
+            "shorts": bool(raw_plat.get("shorts", False)),
+            "reels": bool(raw_plat.get("reels", False)),
+        }
+
         return DriveProjectItem(
             id=job_id,
             folder_id=None,
@@ -205,6 +218,7 @@ class LocalCacheService:
             fecha_planeada=meta.get("fecha_planeada"),
             fecha_publicacion=meta.get("fecha_publicacion"),
             notas_internas=meta.get("notas_internas"),
+            plataformas=plataformas,
             cut_timestamp=meta.get("cut_timestamp"),
             original_duration=meta.get("original_duration"),
             trimmed_duration=meta.get("trimmed_duration"),

@@ -17,6 +17,9 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('Todos')
   const [driveBrowserOpen, setDriveBrowserOpen] = useState(false)
   const [driveImportedVideo, setDriveImportedVideo] = useState(null)
+  const [batchQueue, setBatchQueue] = useState([])
+  const [batchTotal, setBatchTotal] = useState(0)
+  const [pendingBatchFile, setPendingBatchFile] = useState(null)
   const [toast, setToast] = useState(null)
   const [installPrompt, setInstallPrompt] = useState(null)
 
@@ -98,6 +101,41 @@ export default function App() {
     setDriveImportedVideo(uploaded)
   }
 
+  const handleStartBatch = (remainingFiles, totalCount) => {
+    setBatchQueue(remainingFiles)
+    setBatchTotal(totalCount)
+  }
+
+  const handleCancelBatch = () => {
+    setBatchQueue([])
+    setBatchTotal(0)
+    setPendingBatchFile(null)
+  }
+
+  const handleContinueBatch = () => {
+    loadProjects()
+    if (batchQueue.length > 0) {
+      const [next, ...rest] = batchQueue
+      setBatchQueue(rest)
+      setPendingBatchFile(next)
+      setDetailState(null)
+      setActiveTab('studio')
+    } else {
+      setBatchTotal(0)
+      setDetailState(null)
+      setActiveTab('repository')
+    }
+  }
+
+  const batchProgress =
+    batchTotal > 1
+      ? {
+          total: batchTotal,
+          remaining: batchQueue.length,
+          current: Math.min(batchTotal, batchTotal - batchQueue.length),
+        }
+      : null
+
   const publishedCount = projects.filter((p) => p.status === 'Publicado').length
 
   return (
@@ -168,14 +206,17 @@ export default function App() {
             trimResult={detailState.trimResult}
             project={detailState.project}
             driveStatus={driveStatus}
+            batchRemainingCount={detailState.mode === 'create' ? batchQueue.length : 0}
             onBack={(shouldRefresh) => {
               setDetailState(null)
               if (shouldRefresh) loadProjects()
             }}
             onSaved={(savedProject) => {
               loadProjects()
+              setBatchTotal(0)
               setDetailState({ mode: 'edit', project: savedProject })
             }}
+            onContinueBatch={handleContinueBatch}
             onPublished={() => {
               loadProjects()
               setDetailState(null)
@@ -212,6 +253,11 @@ export default function App() {
             onOpenDriveBrowser={() => setDriveBrowserOpen(true)}
             externalVideo={driveImportedVideo}
             onClearExternalVideo={() => setDriveImportedVideo(null)}
+            pendingBatchFile={pendingBatchFile}
+            onClearPendingBatchFile={() => setPendingBatchFile(null)}
+            batchProgress={batchProgress}
+            onStartBatch={handleStartBatch}
+            onCancelBatch={handleCancelBatch}
             onProceedToMetadata={(trimResult) => setDetailState({ mode: 'create', trimResult })}
             onNotify={showToast}
           />

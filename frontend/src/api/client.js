@@ -16,6 +16,7 @@ import {
 import {
   deleteLocalProject,
   getLocalProject,
+  getLocalStorageSummary,
   listLocalProjects,
   putLocalProject,
 } from '../engine/localVaultDb'
@@ -69,6 +70,15 @@ async function requestJson(path, options = {}) {
   return res.json()
 }
 
+function normalizePlatforms(raw) {
+  const obj = raw || {}
+  return {
+    tiktok: Boolean(obj.tiktok),
+    shorts: Boolean(obj.shorts),
+    reels: Boolean(obj.reels),
+  }
+}
+
 function localRecordToProjectItem(rec) {
   const meta = rec.metadata || {}
   return {
@@ -84,6 +94,7 @@ function localRecordToProjectItem(rec) {
     fecha_planeada: meta.fecha_planeada || null,
     fecha_publicacion: meta.fecha_publicacion || null,
     notas_internas: meta.notas_internas || null,
+    plataformas: normalizePlatforms(meta.plataformas),
     cut_timestamp: meta.cut_timestamp ?? null,
     original_duration: meta.original_duration ?? null,
     trimmed_duration: meta.trimmed_duration ?? null,
@@ -92,6 +103,7 @@ function localRecordToProjectItem(rec) {
     resolution: meta.resolution || null,
     fps: meta.fps ?? null,
     thumbnail_url: rec.thumbnail_data_url || null,
+    local_size_bytes: rec.video_blob?.size || null,
     source: 'pending_cache',
     sync_error: rec.sync_error || null,
     pending_job_id: rec.id,
@@ -168,6 +180,7 @@ const standaloneApi = {
       fecha_planeada: payload.fecha_planeada || null,
       fecha_publicacion: publishedAt,
       notas_internas: payload.notas_internas || null,
+      plataformas: normalizePlatforms(payload.plataformas),
       created_at: nowIso,
       updated_at: nowIso,
       cut_timestamp: payload.cut_timestamp,
@@ -285,6 +298,9 @@ const standaloneApi = {
         fecha_planeada: payload.fecha_planeada || null,
         fecha_publicacion: publishedAt,
         notas_internas: payload.notas_internas || null,
+        plataformas: normalizePlatforms(
+          payload.plataformas !== undefined ? payload.plataformas : rec.metadata?.plataformas
+        ),
         updated_at: nowIso,
       }
       await putLocalProject(rec)
@@ -341,18 +357,25 @@ const standaloneApi = {
     return { ok: true, message: 'Video enviado a la papelera de Google Drive ✓' }
   },
 
-  async getProjectVideoUrl(project) {
+  async getLocalStorageSummary() {
+    return getLocalStorageSummary()
+  },
+
+  async getProjectVideoBlob(project) {
     if (!project) return null
     if (project.source === 'pending_cache' || project.id?.startsWith('pending_')) {
       const rec = await getLocalProject(project.id)
-      if (!rec?.video_blob) return null
-      return URL.createObjectURL(rec.video_blob)
+      return rec?.video_blob || null
     }
     if (project.video_file_id) {
-      const blob = await downloadDriveFileBlob(project.video_file_id)
-      return URL.createObjectURL(blob)
+      return downloadDriveFileBlob(project.video_file_id)
     }
     return null
+  },
+
+  async getProjectVideoUrl(project) {
+    const blob = await standaloneApi.getProjectVideoBlob(project)
+    return blob ? URL.createObjectURL(blob) : null
   },
 }
 
@@ -460,6 +483,18 @@ const backendApi = {
     return requestJson(`/api/drive/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     })
+  },
+
+  async getLocalStorageSummary() {
+    return { count: 0, totalBytes: 0 }
+  },
+
+  async getProjectVideoBlob(project) {
+    if (!project) return null
+    const url = resolveApiUrl(project.video_stream_url || `/api/drive/projects/${project.id}/video`)
+    const res = await fetch(url)
+    if (!res.ok) throw new Error('No se pudo obtener el archivo de video.')
+    return res.blob()
   },
 
   async getProjectVideoUrl(project) {

@@ -112,6 +112,10 @@ class ProjectMetadataPayload(BaseModel):
         default=None,
         description="Optional internal creator notes",
     )
+    plataformas: Optional[Dict[str, bool]] = Field(
+        default=None,
+        description="Published platform checklist (tiktok, shorts, reels)",
+    )
 
 
 class SaveProjectRequest(ProjectMetadataPayload):
@@ -140,6 +144,9 @@ class DriveProjectItem(BaseModel):
     fecha_planeada: Optional[str] = None
     fecha_publicacion: Optional[str] = None
     notas_internas: Optional[str] = None
+    plataformas: Dict[str, bool] = Field(
+        default_factory=lambda: {"tiktok": False, "shorts": False, "reels": False}
+    )
     cut_timestamp: Optional[float] = None
     original_duration: Optional[float] = None
     trimmed_duration: Optional[float] = None

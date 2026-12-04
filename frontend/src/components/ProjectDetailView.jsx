@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import {
   ArrowLeft,
+  ArrowRight,
+  BookMarked,
   Calendar,
   Check,
   CheckCircle2,
@@ -11,6 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Share2,
   Smartphone,
   StickyNote,
   Trash2,
@@ -24,6 +27,22 @@ import {
 } from '../utils/format'
 import { MetadataCard } from './MetadataCard'
 import { STATUS_OPTIONS, StatusBadge } from './StatusBadge'
+import { TemplatesModal } from './TemplatesModal'
+
+const PLATFORMS = [
+  { key: 'tiktok', label: 'TikTok' },
+  { key: 'shorts', label: 'Shorts' },
+  { key: 'reels', label: 'Reels' },
+]
+
+function normalizePlatforms(raw) {
+  const obj = raw || {}
+  return {
+    tiktok: Boolean(obj.tiktok),
+    shorts: Boolean(obj.shorts),
+    reels: Boolean(obj.reels),
+  }
+}
 
 function defaultTitleFromFilename(filename) {
   if (!filename) return 'Nuevo Video Vertical'
@@ -35,9 +54,11 @@ export function ProjectDetailView({
   trimResult,
   project,
   driveStatus,
+  batchRemainingCount = 0,
   onBack,
   onSaved,
   onPublished,
+  onContinueBatch,
   onNotify,
 }) {
   const isNew = mode === 'create'
@@ -51,12 +72,17 @@ export function ProjectDetailView({
   const [status, setStatus] = useState(isNew ? 'Listo para publicar' : project?.status || 'Borrador')
   const [fechaPlaneada, setFechaPlaneada] = useState(isNew ? '' : project?.fecha_planeada || '')
   const [notasInternas, setNotasInternas] = useState(isNew ? '' : project?.notas_internas || '')
+  const [plataformas, setPlataformas] = useState(() =>
+    isNew ? { tiktok: false, shorts: false, reels: false } : normalizePlatforms(project?.plataformas)
+  )
 
   const [saving, setSaving] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [retrying, setRetrying] = useState(false)
+  const [sharing, setSharing] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [templatesOpen, setTemplatesOpen] = useState(false)
   const [downloadedVideo, setDownloadedVideo] = useState(false)
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
 
@@ -94,6 +120,7 @@ export function ProjectDetailView({
 
   const copiedCount = Object.values(sessionCopied).filter(Boolean).length
 
+  const origPlat = normalizePlatforms(project?.plataformas)
   const hasUnsavedChanges =
     !isNew &&
     (title !== (project?.title || '') ||
@@ -101,7 +128,10 @@ export function ProjectDetailView({
       pinnedMessage !== (project?.pinned_message || '') ||
       status !== (project?.status || 'Borrador') ||
       (fechaPlaneada || '') !== (project?.fecha_planeada || '') ||
-      (notasInternas || '') !== (project?.notas_internas || ''))
+      (notasInternas || '') !== (project?.notas_internas || '') ||
+      plataformas.tiktok !== origPlat.tiktok ||
+      plataformas.shorts !== origPlat.shorts ||
+      plataformas.reels !== origPlat.reels)
 
   const videoStreamUrl = isNew
     ? resolveApiUrl(trimResult?.stream_url)
@@ -146,6 +176,53 @@ export function ProjectDetailView({
     setTimeout(() => setDownloadedVideo(false), 2600)
   }
 
+  const handleNativeShareVideo = async () => {
+    if (!project) return
+    if (typeof navigator === 'undefined' || !navigator.share) {
+      onNotify?.('Tu navegador no soporta compartir archivos directos. Usa "Descargar .mp4".', 'info')
+      return
+    }
+    setSharing(true)
+    try {
+      const blob = await api.getProjectVideoBlob(project)
+      if (!blob) throw new Error('No se pudo leer el video para compartir.')
+      const safeSlug = (title || 'video_editado').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 48)
+      const videoFile = new File([blob], `${safeSlug}.mp4`, { type: 'video/mp4' })
+
+      if (navigator.canShare && !navigator.canShare({ files: [videoFile] })) {
+        onNotify?.('Este navegador no permite compartir archivos .mp4 directamente. Usa "Descargar .mp4".', 'info')
+        return
+      }
+
+      await navigator.share({
+        files: [videoFile],
+        title: title || 'ClipVault Studio',
+        text: description || title || '',
+      })
+      onNotify?.('Video enviado a compartir ✓', 'success')
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        onNotify?.(err?.message || 'No se pudo compartir el video.', 'error')
+      }
+    } finally {
+      setSharing(false)
+    }
+  }
+
+  const handleApplyTemplate = (tpl) => {
+    if (tpl.target === 'pinned_message') {
+      setPinnedMessage((prev) => (prev.trim() ? `${prev.trim()}\n\n${tpl.content}` : tpl.content))
+      onNotify?.(`Plantilla "${tpl.name}" insertada en Mensaje fijado ✓`, 'success')
+    } else {
+      setDescription((prev) => (prev.trim() ? `${prev.trim()}\n\n${tpl.content}` : tpl.content))
+      onNotify?.(`Plantilla "${tpl.name}" insertada en Descripción ✓`, 'success')
+    }
+  }
+
+  const togglePlatform = (key) => {
+    setPlataformas((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
   const handleExportAllTxt = () => {
     const content = buildCombinedMetadataText({
       title,
@@ -177,6 +254,7 @@ export function ProjectDetailView({
         status: nextStatus,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        plataformas,
         cut_timestamp: trimResult.cut_time,
         original_duration: trimResult.original_info.duration,
         trimmed_duration: trimResult.trimmed_info.duration,
@@ -196,6 +274,7 @@ export function ProjectDetailView({
         status: nextStatus,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        plataformas,
       })
       return updated
     }
@@ -210,12 +289,16 @@ export function ProjectDetailView({
         if (!isNew) {
           onNotify?.(
             isPending
-              ? 'Cambios guardados en caché temporal ✓'
+              ? 'Cambios guardados en caché local ✓'
               : 'metadatos.json y metadatos.txt actualizados en Drive ✓',
             'success'
           )
         }
-        onSaved?.(saved)
+        if (isNew && batchRemainingCount > 0 && onContinueBatch) {
+          onContinueBatch()
+        } else {
+          onSaved?.(saved)
+        }
       }
     } catch (err) {
       onNotify?.(err.message, 'error')
@@ -257,6 +340,7 @@ export function ProjectDetailView({
         status,
         fecha_planeada: fechaPlaneada || null,
         notas_internas: notasInternas.trim() || null,
+        plataformas,
       })
       const res = await api.retryPendingSync(project.pending_job_id)
       onNotify?.(res.message, res.synced ? 'success' : 'error')
@@ -291,7 +375,7 @@ export function ProjectDetailView({
   return (
     <div className="space-y-4">
       {/* Top Action Header */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => onBack?.(false)}
@@ -304,15 +388,33 @@ export function ProjectDetailView({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            id="open-templates-btn"
+            onClick={() => setTemplatesOpen(true)}
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+          >
+            <BookMarked className="h-4 w-4" />
+            <span>Plantillas</span>
+          </button>
+
+          <button
+            type="button"
             id="export-all-txt-btn"
             onClick={handleExportAllTxt}
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#16161A] px-3 text-xs font-medium text-zinc-200 transition hover:bg-[#1F1F26]"
           >
             <Download className="h-4 w-4 text-zinc-400" />
-            <span>3 textos .txt</span>
+            <span>.txt</span>
           </button>
         </div>
       </div>
+
+      {/* Batch Queue Notice */}
+      {isNew && batchRemainingCount > 0 && (
+        <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs font-medium text-emerald-200">
+          Cola por lotes activa: al guardar este video pasarás automáticamente al siguiente ({batchRemainingCount}{' '}
+          {batchRemainingCount === 1 ? 'video restante' : 'videos restantes'}).
+        </div>
+      )}
 
       {/* Pending Sync Retry Alert */}
       {isPending && (
@@ -348,7 +450,7 @@ export function ProjectDetailView({
         </div>
       )}
 
-      {/* STEP 1 OF MODO PUBLICAR: Compact Player + Prominent Download to Phone CTA */}
+      {/* STEP 1 OF MODO PUBLICAR: Compact Player + Native Share & Download CTAs */}
       <section className="studio-card space-y-4 p-4">
         <div className="flex items-start gap-3.5">
           <div className="w-[104px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black">
@@ -403,27 +505,74 @@ export function ProjectDetailView({
           </div>
         </div>
 
-        {/* Prominent 1-Tap Video Download for Mobile Publishing */}
+        {/* Prominent 1-Tap Share to TikTok/Shorts/Reels + Download to Phone */}
         {!isNew && (
-          <button
-            type="button"
-            id="download-video-mobile-btn"
-            onClick={handleDownloadVideoToPhone}
-            className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99]"
-          >
-            {downloadedVideo ? (
-              <>
-                <Check className="h-4 w-4 stroke-[2.5]" />
-                Descargando video_editado.mp4 ✓
-              </>
-            ) : (
-              <>
-                <Smartphone className="h-4 w-4" />
-                Descargar video al celular (.mp4)
-              </>
-            )}
-          </button>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              id="share-video-native-btn"
+              onClick={handleNativeShareVideo}
+              disabled={sharing}
+              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99] disabled:opacity-60"
+            >
+              {sharing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Share2 className="h-4 w-4" />}
+              {sharing ? 'Preparando video…' : 'Compartir a redes'}
+            </button>
+
+            <button
+              type="button"
+              id="download-video-mobile-btn"
+              onClick={handleDownloadVideoToPhone}
+              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-sm font-semibold text-[#F4F4F6] transition hover:bg-[#2A2A34] active:scale-[0.99]"
+            >
+              {downloadedVideo ? (
+                <>
+                  <Check className="h-4 w-4 text-emerald-400 stroke-[2.5]" />
+                  Descargando .mp4 ✓
+                </>
+              ) : (
+                <>
+                  <Smartphone className="h-4 w-4 text-zinc-300" />
+                  Descargar al celular (.mp4)
+                </>
+              )}
+            </button>
+          </div>
         )}
+      </section>
+
+      {/* Platform Checklist (TikTok / Shorts / Reels) */}
+      <section className="studio-card space-y-2.5 p-4">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            Redes donde ya se publicó
+          </span>
+          <span className="font-mono-code text-[11px] text-zinc-400">
+            {Object.values(plataformas).filter(Boolean).length}/3 redes
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          {PLATFORMS.map((p) => {
+            const active = Boolean(plataformas[p.key])
+            return (
+              <button
+                key={p.key}
+                type="button"
+                id={`platform-${p.key}-btn`}
+                aria-pressed={active}
+                onClick={() => togglePlatform(p.key)}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-semibold transition active:scale-[0.97] ${
+                  active
+                    ? 'border-emerald-500/50 bg-emerald-500/18 text-emerald-200'
+                    : 'border-white/10 bg-[#0F0F13] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                }`}
+              >
+                {active && <Check className="h-3.5 w-3.5 text-emerald-400 stroke-[2.5]" />}
+                <span>{p.label}</span>
+              </button>
+            )
+          })}
+        </div>
       </section>
 
       {/* Session Copy Progress Bar (Modo Publicar) */}
@@ -585,12 +734,17 @@ export function ProjectDetailView({
                 <Loader2 className="h-4 w-4 animate-spin" />
                 {isNew ? 'Guardando video y metadatos…' : 'Sincronizando cambios…'}
               </>
+            ) : isNew && batchRemainingCount > 0 ? (
+              <>
+                <ArrowRight className="h-4 w-4" />
+                Guardar y seguir al próximo ({batchRemainingCount} restantes)
+              </>
             ) : isNew ? (
               <>
                 <CloudUpload className="h-4 w-4" />
                 {driveStatus?.connected
                   ? `Guardar en Repositorio Drive (${driveStatus.root_folder_name}/)`
-                  : 'Guardar en Repositorio (caché temporal)'}
+                  : 'Guardar en Repositorio (caché local)'}
               </>
             ) : (
               <>
@@ -602,7 +756,7 @@ export function ProjectDetailView({
         )}
       </section>
 
-      {/* STEP 3 OF MODO PUBLICAR: Closing Action ("Marcar como Publicado" / Revert) */}
+      {/* STEP 3 OF MODO PUBLICAR: Closing Action ("Marcar como Publicado" / Revert / Delete) */}
       {!isNew && (
         <section className="studio-card space-y-3 p-4 sm:p-5">
           {status === 'Publicado' ? (
@@ -704,6 +858,14 @@ export function ProjectDetailView({
           )}
         </section>
       )}
+
+      {/* Templates Modal */}
+      <TemplatesModal
+        open={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        onApplyTemplate={handleApplyTemplate}
+        onNotify={onNotify}
+      />
     </div>
   )
 }

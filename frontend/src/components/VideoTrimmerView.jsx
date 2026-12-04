@@ -27,6 +27,11 @@ export function VideoTrimmerView({
   onOpenDriveBrowser,
   externalVideo,
   onClearExternalVideo,
+  pendingBatchFile,
+  onClearPendingBatchFile,
+  batchProgress = null, // null | { current, total, remaining }
+  onStartBatch,
+  onCancelBatch,
   onProceedToMetadata,
   onNotify,
 }) {
@@ -66,6 +71,21 @@ export function VideoTrimmerView({
     }
   }
 
+  const processLocalFile = async (file) => {
+    if (!file) return
+    setError(null)
+    setStage('analyzing')
+    setUploadProgressText(`Cargando "${file.name}"…`)
+    try {
+      const uploaded = await api.uploadVideo(file)
+      await runAnalysisForVideo(uploaded)
+    } catch (err) {
+      setError(err.message)
+      setStage('intake')
+      onNotify?.(err.message, 'error')
+    }
+  }
+
   // Handle video imported via DriveBrowserModal
   useEffect(() => {
     if (externalVideo) {
@@ -74,6 +94,16 @@ export function VideoTrimmerView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalVideo])
+
+  // Auto-process next file from batch queue
+  useEffect(() => {
+    if (pendingBatchFile) {
+      const nextFile = pendingBatchFile
+      onClearPendingBatchFile?.()
+      processLocalFile(nextFile)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingBatchFile])
 
   // Auto-position video preview 2 seconds before the suggested cut point
   const handleVideoLoadedMetadata = () => {
@@ -96,20 +126,14 @@ export function VideoTrimmerView({
   }
 
   const handleFileChange = async (e) => {
-    const file = e.target.files?.[0]
+    const files = Array.from(e.target.files || [])
     e.target.value = ''
-    if (!file) return
-    setError(null)
-    setStage('analyzing')
-    setUploadProgressText(`Subiendo "${file.name}"…`)
-    try {
-      const uploaded = await api.uploadVideo(file)
-      await runAnalysisForVideo(uploaded)
-    } catch (err) {
-      setError(err.message)
-      setStage('intake')
-      onNotify?.(err.message, 'error')
+    if (!files.length) return
+    if (files.length > 1) {
+      onStartBatch?.(files.slice(1), files.length)
+      onNotify?.(`Lote iniciado: ${files.length} videos en cola ✓`, 'info')
     }
+    await processLocalFile(files[0])
   }
 
   const adjustCutTime = (delta) => {
@@ -167,10 +191,27 @@ export function VideoTrimmerView({
     setAnalysis(null)
     setTrimResult(null)
     setError(null)
+    onCancelBatch?.()
   }
 
   const duration = analysis?.video_info?.duration || 0
   const removedPreview = Math.max(0, duration - cutTime)
+
+  const batchBanner = batchProgress && batchProgress.total > 1 && (
+    <div className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs">
+      <span className="font-semibold text-emerald-200">
+        Lote: Video {batchProgress.current} de {batchProgress.total}
+        {batchProgress.remaining > 0 ? ` · ${batchProgress.remaining} en espera` : ' · último del lote'}
+      </span>
+      <button
+        type="button"
+        onClick={onCancelBatch}
+        className="rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/20"
+      >
+        Cancelar lote
+      </button>
+    </div>
+  )
 
   // ---- STAGE 1: Dual Intake ----
   if (stage === 'intake') {
@@ -179,7 +220,7 @@ export function VideoTrimmerView({
         <div>
           <h1 className="text-xl font-bold tracking-tight text-[#F5F5F5]">Nuevo Clip</h1>
           <p className="mt-1 text-sm text-[#999999]">
-            Importa tu video vertical 9:16 de Gemini Notebook para detectar y recortar la cortinilla final automáticamente.
+            Importa uno o varios videos 9:16 de Gemini Notebook para recortar sus cortinillas en cola.
           </p>
         </div>
 
@@ -192,6 +233,7 @@ export function VideoTrimmerView({
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           accept=".mp4,.mov,video/mp4,video/quicktime"
           onChange={handleFileChange}
           className="hidden"
@@ -203,16 +245,16 @@ export function VideoTrimmerView({
             type="button"
             id="upload-from-device-btn"
             onClick={() => fileInputRef.current?.click()}
-            className="studio-card group flex min-h-[168px] flex-col items-start justify-between rounded-2xl p-5 text-left transition hover:border-[#3D3D3D] hover:bg-[#1E1E1E] active:scale-[0.99]"
+            className="studio-card group flex min-h-[168px] flex-col items-start justify-between rounded-2xl p-5 text-left transition hover:border-white/20 hover:bg-[#1B1B21] active:scale-[0.99]"
           >
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500 text-[#04140D] transition group-hover:scale-105">
               <Upload className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-[#F5F5F5]">Subir desde dispositivo</h2>
-              <p className="mt-1 text-xs leading-relaxed text-[#9A9A9A]">
-                Selecciona un video <span className="font-mono-code text-[#D4D4D4]">.mp4</span> o{' '}
-                <span className="font-mono-code text-[#D4D4D4]">.mov</span> desde tu galería o archivos.
+              <h2 className="text-base font-semibold text-[#F4F4F6]">Subir desde dispositivo</h2>
+              <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+                Elige 1 o varios videos <span className="font-mono-code text-zinc-200">.mp4</span> /{' '}
+                <span className="font-mono-code text-zinc-200">.mov</span> para procesarlos en lote.
               </p>
             </div>
           </button>
@@ -285,6 +327,7 @@ export function VideoTrimmerView({
 
     return (
       <div className="space-y-4">
+        {batchBanner}
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="truncate text-lg font-bold tracking-tight text-[#F5F5F5]">

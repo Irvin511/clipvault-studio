@@ -237,6 +237,7 @@ def save_project_to_drive(
     if payload.status == ProjectStatus.PUBLISHED and not published_at:
         published_at = now_iso
 
+    raw_plat = payload.plataformas or {}
     metadata_dict = {
         "title": payload.title,
         "description": payload.description,
@@ -245,6 +246,11 @@ def save_project_to_drive(
         "fecha_planeada": payload.fecha_planeada or None,
         "fecha_publicacion": published_at,
         "notas_internas": payload.notas_internas if payload.notas_internas else None,
+        "plataformas": {
+            "tiktok": bool(raw_plat.get("tiktok", False)),
+            "shorts": bool(raw_plat.get("shorts", False)),
+            "reels": bool(raw_plat.get("reels", False)),
+        },
         "created_at": now_iso,
         "updated_at": now_iso,
         "cut_timestamp": payload.cut_timestamp,

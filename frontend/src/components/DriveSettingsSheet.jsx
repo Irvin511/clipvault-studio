@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Database,
   FolderCog,
   HardDrive,
   KeyRound,
@@ -13,7 +14,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { api, IS_STANDALONE } from '../api/client'
-import { copyTextToClipboard } from '../utils/format'
+import { copyTextToClipboard, formatBytes } from '../utils/format'
 
 export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
   const [rootFolder, setRootFolder] = useState(driveStatus?.root_folder_name || 'ClipVault_Videos')
@@ -22,6 +23,14 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
   const [savingClientId, setSavingClientId] = useState(false)
   const [connecting, setConnecting] = useState(false)
   const [copiedOrigin, setCopiedOrigin] = useState(false)
+  const [localStorageInfo, setLocalStorageInfo] = useState({ count: 0, totalBytes: 0 })
+
+  useEffect(() => {
+    api
+      .getLocalStorageSummary()
+      .then((info) => setLocalStorageInfo(info))
+      .catch(() => {})
+  }, [driveStatus])
 
   useEffect(() => {
     if (driveStatus?.root_folder_name) {
@@ -293,6 +302,28 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
           </div>
         </form>
       </section>
+
+      {/* Local Storage Usage Card */}
+      {isStandalone && (
+        <section className="studio-card space-y-2 p-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <Database className="h-5 w-5 text-zinc-300" />
+              <h2 className="text-sm font-semibold text-[#F4F4F6]">Espacio local en este dispositivo</h2>
+            </div>
+            <span className="font-mono-code rounded-full border border-white/10 bg-white/[0.06] px-2.5 py-0.5 text-xs font-semibold text-zinc-200">
+              {localStorageInfo.totalBytes > 0 ? formatBytes(localStorageInfo.totalBytes) : '0 B'}
+            </span>
+          </div>
+          <p className="text-xs text-zinc-400">
+            {localStorageInfo.count === 0
+              ? 'Sin videos pendientes en caché local. Todo está limpio.'
+              : `${localStorageInfo.count} ${
+                  localStorageInfo.count === 1 ? 'video guardado' : 'videos guardados'
+                } en IndexedDB. Al sincronizarlos a Drive se libera este espacio automáticamente.`}
+          </p>
+        </section>
+      )}
 
       {/* Local FFmpeg Engine Verification */}
       <section className="studio-card space-y-2.5 p-5">

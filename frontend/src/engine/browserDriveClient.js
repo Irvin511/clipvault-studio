@@ -357,6 +357,15 @@ export async function downloadDriveFileBlob(fileId) {
   return res.blob()
 }
 
+function normalizePlatforms(raw) {
+  const obj = raw || {}
+  return {
+    tiktok: Boolean(obj.tiktok),
+    shorts: Boolean(obj.shorts),
+    reels: Boolean(obj.reels),
+  }
+}
+
 export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderName, rootFolderName) {
   const rootId = await ensureRootFolder(rootFolderName)
   const projectFolderName = folderName || buildProjectFolderName(metadata.title)
@@ -382,8 +391,13 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
     'video/mp4'
   )
 
+  const cleanMeta = {
+    ...metadata,
+    plataformas: normalizePlatforms(metadata.plataformas),
+  }
+
   // 2. Upload metadatos.json
-  const jsonBlob = new Blob([JSON.stringify(metadata, null, 2)], { type: 'application/json' })
+  const jsonBlob = new Blob([JSON.stringify(cleanMeta, null, 2)], { type: 'application/json' })
   await uploadMultipartFile(
     { name: 'metadatos.json', parents: [subfolder.id] },
     jsonBlob,
@@ -391,7 +405,7 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
   )
 
   // 3. Upload metadatos.txt
-  const txtBlob = new Blob([formatMetadataTxt(metadata)], { type: 'text/plain; charset=utf-8' })
+  const txtBlob = new Blob([formatMetadataTxt(cleanMeta)], { type: 'text/plain; charset=utf-8' })
   await uploadMultipartFile(
     { name: 'metadatos.txt', parents: [subfolder.id] },
     txtBlob,
@@ -402,22 +416,23 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
     id: subfolder.id,
     folder_id: subfolder.id,
     folder_name: projectFolderName,
-    title: metadata.title,
-    description: metadata.description || '',
-    pinned_message: metadata.pinned_message || '',
-    status: metadata.status || 'Borrador',
-    created_at: metadata.created_at,
-    updated_at: metadata.updated_at,
-    fecha_planeada: metadata.fecha_planeada || null,
-    fecha_publicacion: metadata.fecha_publicacion || null,
-    notas_internas: metadata.notas_internas || null,
-    cut_timestamp: metadata.cut_timestamp ?? null,
-    original_duration: metadata.original_duration ?? null,
-    trimmed_duration: metadata.trimmed_duration ?? null,
-    original_filename: metadata.original_filename || null,
-    encoding_mode: metadata.encoding_mode || null,
-    resolution: metadata.resolution || null,
-    fps: metadata.fps ?? null,
+    title: cleanMeta.title,
+    description: cleanMeta.description || '',
+    pinned_message: cleanMeta.pinned_message || '',
+    status: cleanMeta.status || 'Borrador',
+    created_at: cleanMeta.created_at,
+    updated_at: cleanMeta.updated_at,
+    fecha_planeada: cleanMeta.fecha_planeada || null,
+    fecha_publicacion: cleanMeta.fecha_publicacion || null,
+    notas_internas: cleanMeta.notas_internas || null,
+    plataformas: cleanMeta.plataformas,
+    cut_timestamp: cleanMeta.cut_timestamp ?? null,
+    original_duration: cleanMeta.original_duration ?? null,
+    trimmed_duration: cleanMeta.trimmed_duration ?? null,
+    original_filename: cleanMeta.original_filename || null,
+    encoding_mode: cleanMeta.encoding_mode || null,
+    resolution: cleanMeta.resolution || null,
+    fps: cleanMeta.fps ?? null,
     video_file_id: videoFile.id,
     video_web_view_link: videoFile.webViewLink || null,
     folder_web_view_link: subfolder.webViewLink || null,
@@ -474,6 +489,7 @@ export async function listBrowserDriveProjects() {
       fecha_planeada: meta.fecha_planeada || null,
       fecha_publicacion: meta.fecha_publicacion || null,
       notas_internas: meta.notas_internas || null,
+      plataformas: normalizePlatforms(meta.plataformas),
       cut_timestamp: meta.cut_timestamp ?? null,
       original_duration: meta.original_duration ?? null,
       trimmed_duration: meta.trimmed_duration ?? null,
@@ -532,6 +548,9 @@ export async function updateBrowserDriveMetadata(folderId, payload) {
     fecha_planeada: payload.fecha_planeada || null,
     fecha_publicacion: publishedAt,
     notas_internas: payload.notas_internas || null,
+    plataformas: normalizePlatforms(
+      payload.plataformas !== undefined ? payload.plataformas : existing.plataformas
+    ),
     created_at: existing.created_at || folder.createdTime || nowIso,
     updated_at: nowIso,
   }

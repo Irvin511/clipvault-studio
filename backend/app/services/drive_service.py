@@ -548,6 +548,13 @@ class GoogleDriveService:
             else:
                 published_at = payload.fecha_publicacion if payload.fecha_publicacion else None
 
+            raw_plat = payload.plataformas if payload.plataformas is not None else (existing_meta.get("plataformas") or {})
+            plataformas = {
+                "tiktok": bool(raw_plat.get("tiktok", False)),
+                "shorts": bool(raw_plat.get("shorts", False)),
+                "reels": bool(raw_plat.get("reels", False)),
+            }
+
             updated_meta = {
                 **existing_meta,
                 "title": payload.title,
@@ -557,6 +564,7 @@ class GoogleDriveService:
                 "fecha_planeada": payload.fecha_planeada or None,
                 "fecha_publicacion": published_at,
                 "notas_internas": payload.notas_internas if payload.notas_internas else None,
+                "plataformas": plataformas,
                 "created_at": existing_meta.get("created_at") or folder.get("createdTime") or now_iso,
                 "updated_at": now_iso,
             }
@@ -673,6 +681,13 @@ class GoogleDriveService:
         except ValueError:
             status = ProjectStatus.DRAFT
 
+        raw_plat = metadata.get("plataformas") or {}
+        plataformas = {
+            "tiktok": bool(raw_plat.get("tiktok", False)),
+            "shorts": bool(raw_plat.get("shorts", False)),
+            "reels": bool(raw_plat.get("reels", False)),
+        }
+
         return DriveProjectItem(
             id=folder_id,
             folder_id=folder_id,
@@ -686,6 +701,7 @@ class GoogleDriveService:
             fecha_planeada=metadata.get("fecha_planeada"),
             fecha_publicacion=metadata.get("fecha_publicacion"),
             notas_internas=metadata.get("notas_internas"),
+            plataformas=plataformas,
             cut_timestamp=metadata.get("cut_timestamp"),
             original_duration=metadata.get("original_duration"),
             trimmed_duration=metadata.get("trimmed_duration"),

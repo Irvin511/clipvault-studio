@@ -55,3 +55,15 @@ export async function deleteLocalProject(id) {
     tx.onerror = () => reject(tx.error || new Error('Error eliminando proyecto local.'))
   })
 }
+
+export async function getLocalStorageSummary() {
+  const items = await listLocalProjects()
+  let totalBytes = 0
+  for (const rec of items) {
+    if (rec?.video_blob?.size) {
+      totalBytes += Number(rec.video_blob.size)
+    }
+  }
+  return { count: items.length, totalBytes }
+}
+
