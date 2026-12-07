@@ -407,15 +407,17 @@ def analyze_outro(video_path: Path, video_id: str, settings: Settings) -> Analyz
                     break
 
         if first_white_idx is not None:
-            # Check if there is a short 1-5 frame white flash / fade-to-white ramp right before
+            # Walk backwards past any subtle fade-to-white ramp frames back to clean content
             cut_idx = first_white_idx
-            for back in range(1, min(6, first_white_idx + 1)):
+            ramp_threshold = min(0.45, max(0.18, pre_white_ratio + 0.08))
+            for back in range(1, min(15, first_white_idx + 1)):
                 prev = fine_samples[first_white_idx - back]
-                if prev.white_ratio >= max(0.55, pre_white_ratio + 0.25):
+                if prev.white_ratio > ramp_threshold:
                     cut_idx = first_white_idx - back
                 else:
                     break
-            refined_cut_time = fine_samples[cut_idx].timestamp
+            # Step back a 0.12s safety margin so zero white flash remains at the cut boundary
+            refined_cut_time = max(0.2, fine_samples[cut_idx].timestamp - 0.12)
 
     outro_duration = round(max(0.0, duration - refined_cut_time), 3)
 
@@ -448,8 +450,8 @@ def analyze_outro(video_path: Path, video_id: str, settings: Settings) -> Analyz
     if detected:
         suggested = round(refined_cut_time, 3)
         msg = (
-            f"Cortinilla blanca detectada en {suggested:.2f}s "
-            f"(duración del outro: {outro_duration:.2f}s, confianza {int(confidence * 100)}%)."
+            f"Cortinilla blanca detectada y retrocedida automáticamente (-0.12s anti-destello) a {suggested:.2f}s "
+            f"(confianza {int(confidence * 100)}%)."
         )
     else:
         suggested = round(duration, 3)
@@ -591,8 +593,11 @@ def trim_video(
         proc = _run_ffmpeg(cmd_copy)
         if proc.returncode == 0 and output_path.exists():
             candidate_info = probe_video(output_path, settings)
-            # In AUTO mode, ensure stream copy didn't overshoot cut_time due to B-frames/GOP
-            if mode == TrimMode.COPY or abs(candidate_info.duration - safe_cut) <= 0.15:
+            # In AUTO mode, never let stream copy overshoot past safe_cut into white outro frames
+            if mode == TrimMode.COPY or (
+                candidate_info.duration <= safe_cut + 0.04
+                and candidate_info.duration >= safe_cut - 0.15
+            ):
                 encoding_mode = "stream_copy"
                 report = QualityPreservationReport(
                     same_resolution=(

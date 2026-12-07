@@ -340,16 +340,20 @@ export async function analyzeOutroInBrowser(videoId) {
       }
     }
     if (firstWhiteIdx !== null) {
+      // Walk backwards past any fade-to-white ramp frames until we return cleanly to content baseline
       let cutIdx = firstWhiteIdx
-      for (let back = 1; back <= Math.min(4, firstWhiteIdx); back += 1) {
+      const rampThreshold = Math.min(0.45, Math.max(0.18, preWhiteRatio + 0.08))
+      for (let back = 1; back <= Math.min(12, firstWhiteIdx); back += 1) {
         const prev = fineSamples[firstWhiteIdx - back]
-        if (prev.whiteRatio >= Math.max(0.55, preWhiteRatio + 0.25)) {
+        if (prev.whiteRatio > rampThreshold) {
           cutIdx = firstWhiteIdx - back
         } else {
           break
         }
       }
-      refinedCut = fineSamples[cutIdx].timestamp
+      // Step back an extra 0.12s safety margin so zero white flash remains at the end of the clip
+      const safetyMargin = 0.12
+      refinedCut = Math.max(0.2, fineSamples[cutIdx].timestamp - safetyMargin)
     }
   }
 
@@ -390,7 +394,7 @@ export async function analyzeOutroInBrowser(videoId) {
       frames_analyzed: coarseSamples.length + fineSamples.length,
     },
     message: detected
-      ? `Cortinilla blanca detectada en ${suggested.toFixed(2)}s (outro de ${outroDuration.toFixed(2)}s, confianza ${Math.round(confidence * 100)}%).`
+      ? `Cortinilla blanca detectada y retrocedida automáticamente (-0.12s anti-destello) a ${suggested.toFixed(2)}s (confianza ${Math.round(confidence * 100)}%).`
       : 'No se detectó una cortinilla blanca con confianza suficiente. Puedes elegir el punto de corte manualmente.',
     video_info: info,
   }
@@ -544,7 +548,9 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
         const probeUrl = URL.createObjectURL(probeBlob)
         try {
           const probeVid = await loadVideoElement(probeUrl)
-          if (mode === 'copy' || Math.abs((probeVid.duration || 0) - cutTime) <= 0.3) {
+          const dur = probeVid.duration || 0
+          // Never allow stream copy in auto mode to overshoot past cutTime into white outro frames
+          if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.15)) {
             outBytes = candidate
             encodingMode = 'stream_copy'
           }
