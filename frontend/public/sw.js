@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clipvault-studio-v5';
+const CACHE_NAME = 'clipvault-studio-v6';
 const FFMPEG_CACHE = 'clipvault-ffmpeg-v1';
 const APP_SHELL = ['./', './index.html', './icons/icon-192.png', './icons/icon-512.png'];
 
@@ -32,6 +32,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.pathname.includes('/api/')) return;
+  if (url.pathname.endsWith('.webmanifest') || url.pathname.endsWith('manifest.json')) return;
   if (url.origin !== self.location.origin) return;
 
   // Cache-first for FFmpeg WebAssembly binaries so trimming works offline after first load
