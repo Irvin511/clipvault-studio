@@ -142,7 +142,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F6] flex flex-col">
       {/* Sticky Minimal Top Header */}
       <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0B0D]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-2xl items-center justify-between px-4">
+        <div className="mx-auto flex h-16 max-w-2xl items-center justify-between px-4 md:max-w-4xl lg:max-w-5xl">
           <button
             type="button"
             onClick={() => switchTab('repository')}
@@ -199,7 +199,7 @@ export default function App() {
       </header>
 
       {/* Main Responsive Content Container */}
-      <main className="mx-auto w-full max-w-2xl flex-1 px-4 pb-28 pt-5">
+      <main className="mx-auto w-full max-w-2xl flex-1 px-4 pb-28 pt-5 md:max-w-4xl lg:max-w-5xl">
         {detailState ? (
           <ProjectDetailView
             mode={detailState.mode}
@@ -278,7 +278,7 @@ export default function App() {
         aria-label="Navegación principal"
         className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.08] bg-[#101014]/95 backdrop-blur-md"
       >
-        <div className="mx-auto grid max-w-2xl grid-cols-3 items-center px-3 pt-1.5">
+        <div className="mx-auto grid max-w-2xl grid-cols-3 items-center px-3 pt-1.5 md:max-w-4xl lg:max-w-5xl">
           {/* Tab 1: Repositorio */}
           <button
             type="button"

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clipvault-studio-v3';
+const CACHE_NAME = 'clipvault-studio-v4';
 const FFMPEG_CACHE = 'clipvault-ffmpeg-v1';
 const APP_SHELL = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png'];
 
