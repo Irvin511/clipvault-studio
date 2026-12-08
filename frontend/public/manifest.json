@@ -1,11 +1,11 @@
 {
+  "id": "clipvault-studio-pwa",
   "name": "ClipVault Studio",
   "short_name": "ClipVault",
   "description": "Repositorio móvil y recorte inteligente de cortinilla final para videos verticales de Gemini Notebook con Google Drive.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "any",
   "background_color": "#0B0B0D",
   "theme_color": "#0B0B0D",
   "lang": "es",
