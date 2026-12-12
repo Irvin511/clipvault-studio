@@ -66,11 +66,14 @@ export function LibraryView({
   viewMode = 'repository', // 'repository' | 'published'
   projects,
   loading,
+  refreshing = false,
   statusFilter,
   onStatusFilterChange,
   onSelectProject,
   onStartNewClip,
   onRefresh,
+  onProjectDeleted,
+  onProjectSynced,
   onNotify,
 }) {
   const [searchQuery, setSearchQuery] = useState('')
@@ -146,7 +149,13 @@ export function LibraryView({
     try {
       const res = await api.retryPendingSync(jobId)
       onNotify?.(res.message, res.synced ? 'success' : 'error')
-      await onRefresh?.()
+      if (res.synced && res.project && onProjectSynced) {
+        onProjectSynced(jobId, res.project)
+      } else if (!res.synced && res.project && onProjectSynced) {
+        onProjectSynced(jobId, res.project)
+      } else {
+        await onRefresh?.()
+      }
     } catch (err) {
       onNotify?.(err.message, 'error')
     } finally {
@@ -167,6 +176,9 @@ export function LibraryView({
         const res = await api.retryPendingSync(item.pending_job_id)
         if (res.synced) {
           syncedCount += 1
+          if (res.project && onProjectSynced) {
+            onProjectSynced(item.pending_job_id, res.project)
+          }
         } else {
           lastError = res.error || res.message
         }
@@ -176,7 +188,9 @@ export function LibraryView({
     }
 
     setSyncAllProgress(null)
-    await onRefresh?.()
+    if (!onProjectSynced) {
+      await onRefresh?.()
+    }
     if (syncedCount === total) {
       onNotify?.(`${syncedCount}/${total} videos sincronizados a Google Drive y espacio liberado ✓`, 'success')
     } else if (syncedCount > 0) {
@@ -190,22 +204,34 @@ export function LibraryView({
     if (!deleteTarget) return
     setDeleting(true)
     try {
+      const deletedIds = []
       if (deleteTarget.mode === 'single') {
         const res = await api.deleteProject(deleteTarget.item.id)
+        deletedIds.push(deleteTarget.item.id)
         onNotify?.(res.message || 'Video publicado eliminado ✓', 'success')
       } else if (deleteTarget.mode === 'all') {
-        let deletedCount = 0
-        for (const item of deleteTarget.items) {
-          await api.deleteProject(item.id)
-          deletedCount += 1
+        // Delete in parallel batches of 5 for snappy cleanup
+        const items = deleteTarget.items
+        for (let i = 0; i < items.length; i += 5) {
+          const chunk = items.slice(i, i + 5)
+          await Promise.all(
+            chunk.map(async (item) => {
+              await api.deleteProject(item.id)
+              deletedIds.push(item.id)
+            })
+          )
         }
         onNotify?.(
-          `${deletedCount} ${deletedCount === 1 ? 'video publicado eliminado' : 'videos publicados eliminados'} ✓`,
+          `${deletedIds.length} ${deletedIds.length === 1 ? 'video publicado eliminado' : 'videos publicados eliminados'} ✓`,
           'success'
         )
       }
       setDeleteTarget(null)
-      await onRefresh?.()
+      if (onProjectDeleted) {
+        onProjectDeleted(deletedIds)
+      } else {
+        await onRefresh?.()
+      }
     } catch (err) {
       onNotify?.(err.message, 'error')
     } finally {
@@ -252,7 +278,7 @@ export function LibraryView({
             aria-label="Actualizar repositorio"
             className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-white/10 bg-[#16161A] text-zinc-300 transition hover:border-white/20 hover:text-white active:scale-[0.97]"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${loading || refreshing ? 'animate-spin text-emerald-400' : ''}`} />
           </button>
         </div>
       </div>
@@ -412,7 +438,7 @@ export function LibraryView({
       )}
 
       {/* Repository / Published List */}
-      {loading ? (
+      {loading && projects.length === 0 ? (
         <SkeletonCards />
       ) : displayedProjects.length === 0 ? (
         <div className="studio-card flex flex-col items-center justify-center gap-4 px-6 py-14 text-center">

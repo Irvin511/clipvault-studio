@@ -1,6 +1,7 @@
 const CLIENT_ID_KEY = 'clipvault_google_client_id'
 const ROOT_FOLDER_KEY = 'clipvault_drive_root_folder'
 const TOKEN_STORAGE_KEY = 'clipvault_drive_session_v1'
+const PROJECTS_CACHE_KEY = 'clipvault_drive_projects_cache_v1'
 const FOLDER_MIME = 'application/vnd.google-apps.folder'
 const DRIVE_SCOPES =
   'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly'
@@ -10,6 +11,8 @@ let tokenExpiresAt = 0
 let connectedEmail = null
 let gsiLoadedPromise = null
 let silentRefreshPromise = null
+let cachedRootFolder = { name: null, id: null }
+const videoBlobSessionCache = new Map()
 
 function hydrateSessionFromStorage() {
   try {
@@ -79,6 +82,12 @@ export function setStoredRootFolder(name) {
   const clean = (name || '').trim().replace(/\//g, '-')
   if (!clean) throw new Error('El nombre de la carpeta raíz no puede estar vacío.')
   localStorage.setItem(ROOT_FOLDER_KEY, clean)
+  cachedRootFolder = { name: null, id: null }
+  try {
+    localStorage.removeItem(PROJECTS_CACHE_KEY)
+  } catch {
+    // ignore
+  }
   return clean
 }
 
@@ -97,7 +106,14 @@ export function disconnectBrowserDrive() {
   accessToken = null
   tokenExpiresAt = 0
   connectedEmail = null
+  cachedRootFolder = { name: null, id: null }
+  videoBlobSessionCache.clear()
   localStorage.removeItem(TOKEN_STORAGE_KEY)
+  try {
+    localStorage.removeItem(PROJECTS_CACHE_KEY)
+  } catch {
+    // ignore
+  }
 }
 
 function loadGsiScript() {
@@ -293,25 +309,92 @@ export function formatMetadataTxt(meta) {
   return lines.join('\n')
 }
 
+function readDriveProjectsCache() {
+  try {
+    const raw = localStorage.getItem(PROJECTS_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeDriveProjectsCache(byFolderId) {
+  try {
+    localStorage.setItem(PROJECTS_CACHE_KEY, JSON.stringify(byFolderId))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedDriveProjectsList() {
+  if (!getStoredClientId()) return []
+  const map = readDriveProjectsCache()
+  return Object.values(map)
+    .map((entry) => entry?.project)
+    .filter(Boolean)
+}
+
+export function upsertCachedDriveProject(project) {
+  if (!project?.id || project.source !== 'drive') return
+  const map = readDriveProjectsCache()
+  map[project.id] = {
+    metaModifiedTime: project._metaModifiedTime || new Date().toISOString(),
+    project,
+  }
+  writeDriveProjectsCache(map)
+}
+
+export function removeCachedDriveProject(folderId) {
+  if (!folderId) return
+  const map = readDriveProjectsCache()
+  if (map[folderId]) {
+    delete map[folderId]
+    writeDriveProjectsCache(map)
+  }
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length)
+  let nextIdx = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx
+      nextIdx += 1
+      results[idx] = await worker(items[idx], idx)
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
 async function ensureRootFolder(rootFolderName) {
   const target = (rootFolderName || getStoredRootFolder()).trim()
+  if (cachedRootFolder.name === target && cachedRootFolder.id) {
+    return cachedRootFolder.id
+  }
   const escaped = target.replace(/'/g, "\\'")
   const q = encodeURIComponent(
     `name = '${escaped}' and mimeType = '${FOLDER_MIME}' and 'root' in parents and trashed = false`
   )
   const resp = await driveFetchJson(`/drive/v3/files?q=${q}&pageSize=1&fields=files(id,name)`)
-  if (resp.files?.length) return resp.files[0].id
+  if (resp.files?.length) {
+    cachedRootFolder = { name: target, id: resp.files[0].id }
+    return resp.files[0].id
+  }
 
   const created = await driveFetchJson('/drive/v3/files?fields=id', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: target, mimeType: FOLDER_MIME, parents: ['root'] }),
   })
+  cachedRootFolder = { name: target, id: created.id }
   return created.id
 }
 
 async function uploadMultipartFile(metadataObj, contentBlob, contentType, existingFileId = null) {
-  const boundary = `clipvault_${Date.now()}`
+  const boundary = `clipvault_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
   const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
     metadataObj
   )}\r\n--${boundary}\r\nContent-Type: ${contentType}\r\n\r\n`
@@ -319,8 +402,8 @@ async function uploadMultipartFile(metadataObj, contentBlob, contentType, existi
   const body = new Blob([metaPart, contentBlob, endPart])
 
   const path = existingFileId
-    ? `/upload/drive/v3/files/${existingFileId}?uploadType=multipart&fields=id,webViewLink,thumbnailLink`
-    : `/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink,thumbnailLink`
+    ? `/upload/drive/v3/files/${existingFileId}?uploadType=multipart&fields=id,modifiedTime,webViewLink,thumbnailLink`
+    : `/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime,webViewLink,thumbnailLink`
 
   return driveFetchJson(
     path,
@@ -353,9 +436,23 @@ export async function browseBrowserDriveFolder(parentId = 'root') {
   return { parent_id: parentId, items }
 }
 
+function cacheVideoBlob(fileId, blob) {
+  if (!fileId || !blob) return
+  if (videoBlobSessionCache.size >= 3 && !videoBlobSessionCache.has(fileId)) {
+    const oldestKey = videoBlobSessionCache.keys().next().value
+    videoBlobSessionCache.delete(oldestKey)
+  }
+  videoBlobSessionCache.set(fileId, blob)
+}
+
 export async function downloadDriveFileBlob(fileId) {
+  if (videoBlobSessionCache.has(fileId)) {
+    return videoBlobSessionCache.get(fileId)
+  }
   const res = await driveFetch(`/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`)
-  return res.blob()
+  const blob = await res.blob()
+  cacheVideoBlob(fileId, blob)
+  return blob
 }
 
 function normalizePlatforms(raw) {
@@ -385,35 +482,29 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
     }),
   })
 
-  // 1. Upload video_editado.mp4
-  const videoFile = await uploadMultipartFile(
-    { name: 'video_editado.mp4', parents: [subfolder.id] },
-    videoBlob,
-    'video/mp4'
-  )
-
   const cleanMeta = {
     ...metadata,
     plataformas: normalizePlatforms(metadata.plataformas),
   }
 
-  // 2. Upload metadatos.json
+  // Upload video + metadatos.json + metadatos.txt in parallel!
   const jsonBlob = new Blob([JSON.stringify(cleanMeta, null, 2)], { type: 'application/json' })
-  await uploadMultipartFile(
-    { name: 'metadatos.json', parents: [subfolder.id] },
-    jsonBlob,
-    'application/json'
-  )
-
-  // 3. Upload metadatos.txt
   const txtBlob = new Blob([formatMetadataTxt(cleanMeta)], { type: 'text/plain; charset=utf-8' })
-  await uploadMultipartFile(
-    { name: 'metadatos.txt', parents: [subfolder.id] },
-    txtBlob,
-    'text/plain; charset=utf-8'
-  )
 
-  return {
+  const [videoFile, jsonFile, txtFile] = await Promise.all([
+    uploadMultipartFile({ name: 'video_editado.mp4', parents: [subfolder.id] }, videoBlob, 'video/mp4'),
+    uploadMultipartFile({ name: 'metadatos.json', parents: [subfolder.id] }, jsonBlob, 'application/json'),
+    uploadMultipartFile(
+      { name: 'metadatos.txt', parents: [subfolder.id] },
+      txtBlob,
+      'text/plain; charset=utf-8'
+    ),
+  ])
+
+  // Pre-warm session cache so immediate playback/download doesn't re-fetch from Drive
+  cacheVideoBlob(videoFile.id, videoBlob)
+
+  const project = {
     id: subfolder.id,
     folder_id: subfolder.id,
     folder_name: projectFolderName,
@@ -440,7 +531,12 @@ export async function uploadProjectToBrowserDrive(videoBlob, metadata, folderNam
     folder_web_view_link: subfolder.webViewLink || null,
     thumbnail_url: videoFile.thumbnailLink || null,
     source: 'drive',
+    _metaFileId: jsonFile?.id || null,
+    _txtFileId: txtFile?.id || null,
+    _metaModifiedTime: jsonFile?.modifiedTime || cleanMeta.updated_at,
   }
+  upsertCachedDriveProject(project)
+  return project
 }
 
 export async function listBrowserDriveProjects() {
@@ -451,14 +547,78 @@ export async function listBrowserDriveProjects() {
     `/drive/v3/files?q=${q}&pageSize=100&orderBy=createdTime%20desc&fields=files(id,name,createdTime,modifiedTime,webViewLink)`
   )
 
-  const results = []
-  for (const folder of foldersResp.files || []) {
-    const cq = encodeURIComponent(`'${folder.id}' in parents and trashed = false`)
-    const childrenResp = await driveFetchJson(
-      `/drive/v3/files?q=${cq}&pageSize=20&fields=files(id,name,webViewLink,thumbnailLink)`
+  const folders = foldersResp.files || []
+  if (folders.length === 0) {
+    writeDriveProjectsCache({})
+    return []
+  }
+
+  const folderIdSet = new Set(folders.map((f) => f.id))
+  const childrenByFolder = new Map()
+
+  // Batch-fetch all ClipVault project children in 1 request instead of N separate folder queries!
+  try {
+    const batchQ = encodeURIComponent(
+      "(name = 'metadatos.json' or name = 'metadatos.txt' or name = 'video_editado.mp4') and trashed = false"
     )
-    const map = {}
-    for (const c of childrenResp.files || []) map[c.name] = c
+    let pageToken = null
+    let pages = 0
+    do {
+      const ptParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+      const batchResp = await driveFetchJson(
+        `/drive/v3/files?q=${batchQ}&pageSize=1000${ptParam}&fields=nextPageToken,files(id,name,parents,modifiedTime,webViewLink,thumbnailLink)`
+      )
+      for (const f of batchResp.files || []) {
+        const parentId = f.parents?.[0]
+        if (!parentId || !folderIdSet.has(parentId)) continue
+        if (!childrenByFolder.has(parentId)) childrenByFolder.set(parentId, {})
+        childrenByFolder.get(parentId)[f.name] = f
+      }
+      pageToken = batchResp.nextPageToken || null
+      pages += 1
+    } while (pageToken && pages < 5)
+  } catch {
+    // If batch query fails for any reason, per-folder fallback below handles it transparently
+  }
+
+  const prevCache = readDriveProjectsCache()
+  const nextCache = {}
+
+  // Download ONLY changed/new metadatos.json files in parallel (8 concurrent workers)
+  const results = await runWithConcurrency(folders, 8, async (folder) => {
+    let map = childrenByFolder.get(folder.id)
+    if (!map) {
+      const cq = encodeURIComponent(`'${folder.id}' in parents and trashed = false`)
+      const childrenResp = await driveFetchJson(
+        `/drive/v3/files?q=${cq}&pageSize=10&fields=files(id,name,modifiedTime,webViewLink,thumbnailLink)`
+      )
+      map = {}
+      for (const c of childrenResp.files || []) map[c.name] = c
+    }
+
+    const metaFile = map['metadatos.json']
+    const videoFile = map['video_editado.mp4']
+    const cached = prevCache[folder.id]
+
+    // Reuse cached metadata if metadatos.json has the exact same modifiedTime!
+    if (
+      cached?.project &&
+      metaFile?.modifiedTime &&
+      cached.metaModifiedTime === metaFile.modifiedTime
+    ) {
+      const refreshed = {
+        ...cached.project,
+        video_file_id: videoFile?.id || cached.project.video_file_id || null,
+        video_web_view_link: videoFile?.webViewLink || cached.project.video_web_view_link || null,
+        thumbnail_url: videoFile?.thumbnailLink || cached.project.thumbnail_url || null,
+        folder_web_view_link: folder.webViewLink || cached.project.folder_web_view_link || null,
+        _metaFileId: metaFile.id,
+        _txtFileId: map['metadatos.txt']?.id || null,
+        _metaModifiedTime: metaFile.modifiedTime,
+      }
+      nextCache[folder.id] = { metaModifiedTime: metaFile.modifiedTime, project: refreshed }
+      return refreshed
+    }
 
     let meta = {
       title: folder.name,
@@ -468,9 +628,9 @@ export async function listBrowserDriveProjects() {
       created_at: folder.createdTime || '',
       updated_at: folder.modifiedTime || '',
     }
-    if (map['metadatos.json']) {
+    if (metaFile) {
       try {
-        const res = await driveFetch(`/drive/v3/files/${map['metadatos.json'].id}?alt=media`)
+        const res = await driveFetch(`/drive/v3/files/${metaFile.id}?alt=media`)
         const parsed = await res.json()
         meta = { ...meta, ...parsed }
       } catch {
@@ -478,7 +638,7 @@ export async function listBrowserDriveProjects() {
       }
     }
 
-    results.push({
+    const project = {
       id: folder.id,
       folder_id: folder.id,
       folder_name: folder.name,
@@ -500,32 +660,68 @@ export async function listBrowserDriveProjects() {
       encoding_mode: meta.encoding_mode || null,
       resolution: meta.resolution || null,
       fps: meta.fps ?? null,
-      video_file_id: map['video_editado.mp4']?.id || null,
-      video_web_view_link: map['video_editado.mp4']?.webViewLink || null,
+      video_file_id: videoFile?.id || null,
+      video_web_view_link: videoFile?.webViewLink || null,
       folder_web_view_link: folder.webViewLink || null,
-      thumbnail_url: map['video_editado.mp4']?.thumbnailLink || null,
+      thumbnail_url: videoFile?.thumbnailLink || null,
       source: 'drive',
-    })
-  }
-  return results
+      _metaFileId: metaFile?.id || null,
+      _txtFileId: map['metadatos.txt']?.id || null,
+      _metaModifiedTime: metaFile?.modifiedTime || folder.modifiedTime || '',
+    }
+    nextCache[folder.id] = {
+      metaModifiedTime: project._metaModifiedTime,
+      project,
+    }
+    return project
+  })
+
+  writeDriveProjectsCache(nextCache)
+  return results.filter(Boolean)
 }
 
 export async function updateBrowserDriveMetadata(folderId, payload) {
-  const folder = await driveFetchJson(`/drive/v3/files/${folderId}?fields=id,name,webViewLink,createdTime`)
-  const cq = encodeURIComponent(`'${folderId}' in parents and trashed = false`)
-  const childrenResp = await driveFetchJson(
-    `/drive/v3/files?q=${cq}&pageSize=20&fields=files(id,name,webViewLink,thumbnailLink)`
-  )
-  const map = {}
-  for (const c of childrenResp.files || []) map[c.name] = c
+  const prevCache = readDriveProjectsCache()
+  const cachedProj = prevCache[folderId]?.project
 
-  let existing = {}
-  if (map['metadatos.json']) {
-    try {
-      const res = await driveFetch(`/drive/v3/files/${map['metadatos.json'].id}?alt=media`)
-      existing = await res.json()
-    } catch {
-      existing = {}
+  let folderName = cachedProj?.folder_name || ''
+  let folderLink = cachedProj?.folder_web_view_link || null
+  let folderCreated = cachedProj?.created_at || ''
+  let metaFileId = cachedProj?._metaFileId || null
+  let txtFileId = cachedProj?._txtFileId || null
+  let videoFile = cachedProj?.video_file_id
+    ? {
+        id: cachedProj.video_file_id,
+        webViewLink: cachedProj.video_web_view_link,
+        thumbnailLink: cachedProj.thumbnail_url,
+      }
+    : null
+  let existing = cachedProj ? { ...cachedProj } : {}
+
+  // Only list folder children if we don't already have cached file IDs
+  if (!metaFileId || !txtFileId) {
+    const [folder, childrenResp] = await Promise.all([
+      driveFetchJson(`/drive/v3/files/${folderId}?fields=id,name,webViewLink,createdTime`),
+      driveFetchJson(
+        `/drive/v3/files?q=${encodeURIComponent(`'${folderId}' in parents and trashed = false`)}&pageSize=10&fields=files(id,name,webViewLink,thumbnailLink)`
+      ),
+    ])
+    folderName = folder.name
+    folderLink = folder.webViewLink || null
+    folderCreated = folder.createdTime || ''
+    const map = {}
+    for (const c of childrenResp.files || []) map[c.name] = c
+    metaFileId = map['metadatos.json']?.id || null
+    txtFileId = map['metadatos.txt']?.id || null
+    videoFile = map['video_editado.mp4'] || videoFile
+
+    if (metaFileId && !cachedProj) {
+      try {
+        const res = await driveFetch(`/drive/v3/files/${metaFileId}?alt=media`)
+        existing = await res.json()
+      } catch {
+        existing = {}
+      }
     }
   }
 
@@ -543,7 +739,6 @@ export async function updateBrowserDriveMetadata(folderId, payload) {
   }
 
   const updatedMeta = {
-    ...existing,
     title: payload.title,
     description: payload.description || '',
     pinned_message: payload.pinned_message || '',
@@ -555,36 +750,46 @@ export async function updateBrowserDriveMetadata(folderId, payload) {
     plataformas: normalizePlatforms(
       payload.plataformas !== undefined ? payload.plataformas : existing.plataformas
     ),
-    created_at: existing.created_at || folder.createdTime || nowIso,
+    created_at: existing.created_at || folderCreated || nowIso,
     updated_at: nowIso,
+    cut_timestamp: existing.cut_timestamp ?? null,
+    original_duration: existing.original_duration ?? null,
+    trimmed_duration: existing.trimmed_duration ?? null,
+    original_filename: existing.original_filename || null,
+    encoding_mode: existing.encoding_mode || null,
+    resolution: existing.resolution || null,
+    fps: existing.fps ?? null,
   }
 
-  // Update ONLY metadatos.json and metadatos.txt (never re-uploads video_editado.mp4)
+  // Update metadatos.json and metadatos.txt in PARALLEL (never re-uploads video_editado.mp4)
   const jsonBlob = new Blob([JSON.stringify(updatedMeta, null, 2)], { type: 'application/json' })
-  if (map['metadatos.json']) {
-    await uploadMultipartFile({}, jsonBlob, 'application/json', map['metadatos.json'].id)
-  } else {
-    await uploadMultipartFile({ name: 'metadatos.json', parents: [folderId] }, jsonBlob, 'application/json')
-  }
-
   const txtBlob = new Blob([formatMetadataTxt(updatedMeta)], { type: 'text/plain; charset=utf-8' })
-  if (map['metadatos.txt']) {
-    await uploadMultipartFile({}, txtBlob, 'text/plain; charset=utf-8', map['metadatos.txt'].id)
-  } else {
-    await uploadMultipartFile({ name: 'metadatos.txt', parents: [folderId] }, txtBlob, 'text/plain; charset=utf-8')
-  }
 
-  return {
+  const [jsonRes, txtRes] = await Promise.all([
+    metaFileId
+      ? uploadMultipartFile({}, jsonBlob, 'application/json', metaFileId)
+      : uploadMultipartFile({ name: 'metadatos.json', parents: [folderId] }, jsonBlob, 'application/json'),
+    txtFileId
+      ? uploadMultipartFile({}, txtBlob, 'text/plain; charset=utf-8', txtFileId)
+      : uploadMultipartFile({ name: 'metadatos.txt', parents: [folderId] }, txtBlob, 'text/plain; charset=utf-8'),
+  ])
+
+  const updatedProject = {
     id: folderId,
     folder_id: folderId,
-    folder_name: folder.name,
+    folder_name: folderName,
     ...updatedMeta,
-    video_file_id: map['video_editado.mp4']?.id || null,
-    video_web_view_link: map['video_editado.mp4']?.webViewLink || null,
-    folder_web_view_link: folder.webViewLink || null,
-    thumbnail_url: map['video_editado.mp4']?.thumbnailLink || null,
+    video_file_id: videoFile?.id || null,
+    video_web_view_link: videoFile?.webViewLink || null,
+    folder_web_view_link: folderLink,
+    thumbnail_url: videoFile?.thumbnailLink || null,
     source: 'drive',
+    _metaFileId: jsonRes?.id || metaFileId,
+    _txtFileId: txtRes?.id || txtFileId,
+    _metaModifiedTime: jsonRes?.modifiedTime || nowIso,
   }
+  upsertCachedDriveProject(updatedProject)
+  return updatedProject
 }
 
 export async function trashBrowserDriveProject(folderId) {
@@ -593,6 +798,7 @@ export async function trashBrowserDriveProject(folderId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ trashed: true }),
   })
+  removeCachedDriveProject(folderId)
   return true
 }
 

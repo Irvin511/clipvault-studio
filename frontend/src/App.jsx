@@ -14,6 +14,7 @@ export default function App() {
   const [driveStatus, setDriveStatus] = useState(null)
   const [projects, setProjects] = useState([])
   const [loadingProjects, setLoadingProjects] = useState(true)
+  const [refreshingProjects, setRefreshingProjects] = useState(false)
   const [statusFilter, setStatusFilter] = useState('Todos')
   const [driveBrowserOpen, setDriveBrowserOpen] = useState(false)
   const [driveImportedVideo, setDriveImportedVideo] = useState(null)
@@ -42,21 +43,65 @@ export default function App() {
     }
   }, [])
 
-  const loadProjects = useCallback(async () => {
-    setLoadingProjects(true)
-    try {
-      const list = await api.listProjects()
-      setProjects(list)
-    } catch (err) {
-      showToast(err.message, 'error')
-    } finally {
-      setLoadingProjects(false)
-    }
-  }, [showToast])
+  const loadProjects = useCallback(
+    async ({ silent = false } = {}) => {
+      if (silent) {
+        setRefreshingProjects(true)
+      } else {
+        setLoadingProjects(true)
+      }
+      try {
+        const list = await api.listProjects()
+        setProjects(list)
+      } catch (err) {
+        showToast(err.message, 'error')
+      } finally {
+        setLoadingProjects(false)
+        setRefreshingProjects(false)
+      }
+    },
+    [showToast]
+  )
+
+  const upsertProjectInState = useCallback((project, replaceId = null) => {
+    if (!project?.id) return
+    setProjects((prev) => {
+      const next = prev.filter((p) => p.id !== project.id && (!replaceId || p.id !== replaceId))
+      next.unshift(project)
+      next.sort((a, b) =>
+        (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '')
+      )
+      return next
+    })
+  }, [])
+
+  const removeProjectsFromState = useCallback((ids) => {
+    const idSet = new Set(Array.isArray(ids) ? ids : [ids])
+    setProjects((prev) => prev.filter((p) => !idSet.has(p.id)))
+  }, [])
 
   useEffect(() => {
+    let active = true
     loadDriveStatus()
-    loadProjects()
+    ;(async () => {
+      try {
+        const cached = await api.getCachedProjects?.()
+        if (active && cached?.length > 0) {
+          setProjects(cached)
+          setLoadingProjects(false)
+          await loadProjects({ silent: true })
+          return
+        }
+      } catch {
+        // Fall through to normal load
+      }
+      if (active) {
+        await loadProjects({ silent: false })
+      }
+    })()
+    return () => {
+      active = false
+    }
   }, [loadDriveStatus, loadProjects])
 
   // Detect OAuth redirect feedback in URL query parameters
@@ -65,7 +110,7 @@ export default function App() {
     if (params.get('drive') === 'connected') {
       showToast('Google Drive conectado correctamente ✓', 'success')
       loadDriveStatus()
-      loadProjects()
+      loadProjects({ silent: projects.length > 0 })
       window.history.replaceState({}, '', window.location.pathname)
     } else if (params.get('drive_error')) {
       showToast(`Error de conexión con Drive: ${params.get('drive_error')}`, 'error')
@@ -112,8 +157,12 @@ export default function App() {
     setPendingBatchFile(null)
   }
 
-  const handleContinueBatch = () => {
-    loadProjects()
+  const handleContinueBatch = (savedProject = null) => {
+    if (savedProject) {
+      upsertProjectInState(savedProject)
+    } else {
+      loadProjects({ silent: true })
+    }
     if (batchQueue.length > 0) {
       const [next, ...rest] = batchQueue
       setBatchQueue(rest)
@@ -209,18 +258,34 @@ export default function App() {
             batchRemainingCount={detailState.mode === 'create' ? batchQueue.length : 0}
             onBack={(shouldRefresh) => {
               setDetailState(null)
-              if (shouldRefresh) loadProjects()
+              if (shouldRefresh) loadProjects({ silent: projects.length > 0 })
             }}
-            onSaved={(savedProject) => {
-              loadProjects()
+            onSaved={(savedProject, replacedId = null) => {
+              if (savedProject) {
+                upsertProjectInState(savedProject, replacedId)
+              } else {
+                loadProjects({ silent: true })
+              }
               setBatchTotal(0)
               setDetailState({ mode: 'edit', project: savedProject })
             }}
             onContinueBatch={handleContinueBatch}
-            onPublished={() => {
-              loadProjects()
+            onPublished={(updatedProject) => {
+              if (updatedProject) {
+                upsertProjectInState(updatedProject)
+              } else {
+                loadProjects({ silent: true })
+              }
               setDetailState(null)
               setActiveTab('published')
+            }}
+            onDeleted={(deletedId) => {
+              if (deletedId) {
+                removeProjectsFromState(deletedId)
+              } else {
+                loadProjects({ silent: true })
+              }
+              setDetailState(null)
             }}
             onNotify={showToast}
           />
@@ -229,11 +294,14 @@ export default function App() {
             viewMode="repository"
             projects={projects}
             loading={loadingProjects}
+            refreshing={refreshingProjects}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             onSelectProject={(project) => setDetailState({ mode: 'edit', project })}
             onStartNewClip={() => switchTab('studio')}
-            onRefresh={loadProjects}
+            onRefresh={() => loadProjects({ silent: projects.length > 0 })}
+            onProjectDeleted={removeProjectsFromState}
+            onProjectSynced={(oldJobId, syncedProject) => upsertProjectInState(syncedProject, oldJobId)}
             onNotify={showToast}
           />
         ) : activeTab === 'published' ? (
@@ -241,11 +309,14 @@ export default function App() {
             viewMode="published"
             projects={projects}
             loading={loadingProjects}
+            refreshing={refreshingProjects}
             statusFilter="Publicado"
             onStatusFilterChange={setStatusFilter}
             onSelectProject={(project) => setDetailState({ mode: 'edit', project })}
             onStartNewClip={() => switchTab('studio')}
-            onRefresh={loadProjects}
+            onRefresh={() => loadProjects({ silent: projects.length > 0 })}
+            onProjectDeleted={removeProjectsFromState}
+            onProjectSynced={(oldJobId, syncedProject) => upsertProjectInState(syncedProject, oldJobId)}
             onNotify={showToast}
           />
         ) : activeTab === 'studio' ? (
@@ -266,7 +337,7 @@ export default function App() {
             driveStatus={driveStatus}
             onRefreshStatus={async () => {
               await loadDriveStatus()
-              await loadProjects()
+              await loadProjects({ silent: projects.length > 0 })
             }}
             onNotify={showToast}
           />

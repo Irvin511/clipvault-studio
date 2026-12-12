@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Loader2,
   Maximize2,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -60,6 +61,7 @@ export function ProjectDetailView({
   onBack,
   onSaved,
   onPublished,
+  onDeleted,
   onContinueBatch,
   onNotify,
 }) {
@@ -83,12 +85,15 @@ export function ProjectDetailView({
   const [publishing, setPublishing] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const [sharing, setSharing] = useState(false)
+  const [downloadingVideo, setDownloadingVideo] = useState(false)
+  const [loadingVideo, setLoadingVideo] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [templatesOpen, setTemplatesOpen] = useState(false)
   const [videoLightboxOpen, setVideoLightboxOpen] = useState(false)
   const [downloadedVideo, setDownloadedVideo] = useState(false)
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
+  const resolvedBlobUrlRef = useRef(null)
 
   // Session copy tracking for "Modo Publicar" (1-minute workflow)
   const [sessionCopied, setSessionCopied] = useState({
@@ -97,10 +102,20 @@ export function ProjectDetailView({
     pinned: false,
   })
 
+  // Auto-resolve ONLY instant local IndexedDB videos; Drive videos load lazily on demand
+  // so opening a card to copy texts or mark as published is instantaneous and saves bandwidth!
   useEffect(() => {
-    if (isNew || !IS_STANDALONE || !project) return undefined
+    setResolvedStandaloneUrl(null)
+    if (resolvedBlobUrlRef.current?.startsWith('blob:')) {
+      URL.revokeObjectURL(resolvedBlobUrlRef.current)
+      resolvedBlobUrlRef.current = null
+    }
+
+    if (isNew || !IS_STANDALONE || !project || project.source !== 'pending_cache') {
+      return undefined
+    }
+
     let active = true
-    let createdBlobUrl = null
     api
       .getProjectVideoUrl(project)
       .then((url) => {
@@ -108,19 +123,40 @@ export function ProjectDetailView({
           if (url?.startsWith('blob:')) URL.revokeObjectURL(url)
           return
         }
-        createdBlobUrl = url
+        resolvedBlobUrlRef.current = url
         setResolvedStandaloneUrl(url)
       })
       .catch(() => {
         if (active) setResolvedStandaloneUrl(null)
       })
+
     return () => {
       active = false
-      if (createdBlobUrl?.startsWith('blob:')) {
-        URL.revokeObjectURL(createdBlobUrl)
+      if (resolvedBlobUrlRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(resolvedBlobUrlRef.current)
+        resolvedBlobUrlRef.current = null
       }
     }
-  }, [isNew, project])
+  }, [isNew, project?.id, project?.source])
+
+  const ensureStandaloneVideoLoaded = useCallback(async () => {
+    if (resolvedStandaloneUrl) return resolvedStandaloneUrl
+    if (!project) return null
+    setLoadingVideo(true)
+    try {
+      const url = await api.getProjectVideoUrl(project)
+      if (url) {
+        if (resolvedBlobUrlRef.current?.startsWith('blob:') && resolvedBlobUrlRef.current !== url) {
+          URL.revokeObjectURL(resolvedBlobUrlRef.current)
+        }
+        resolvedBlobUrlRef.current = url
+        setResolvedStandaloneUrl(url)
+      }
+      return url
+    } finally {
+      setLoadingVideo(false)
+    }
+  }, [project, resolvedStandaloneUrl])
 
   const copiedCount = Object.values(sessionCopied).filter(Boolean).length
 
@@ -153,15 +189,36 @@ export function ProjectDetailView({
             (project?.id ? `/api/drive/projects/${project.id}/video?download=1` : '')
         )
 
+  const handleOpenVideoLightbox = async () => {
+    if (videoStreamUrl) {
+      setVideoLightboxOpen(true)
+      return
+    }
+    if (IS_STANDALONE && project) {
+      try {
+        const url = await ensureStandaloneVideoLoaded()
+        if (url) {
+          setVideoLightboxOpen(true)
+        } else {
+          onNotify?.('No hay video disponible para reproducir.', 'error')
+        }
+      } catch (err) {
+        onNotify?.(err.message || 'No se pudo cargar el video desde Drive.', 'error')
+      }
+    }
+  }
+
   const handleDownloadVideoToPhone = async () => {
     let targetUrl = videoDownloadUrl
     if (!targetUrl && IS_STANDALONE && project) {
+      setDownloadingVideo(true)
       try {
-        targetUrl = await api.getProjectVideoUrl(project)
-        setResolvedStandaloneUrl(targetUrl)
+        targetUrl = await ensureStandaloneVideoLoaded()
       } catch (err) {
         onNotify?.(err.message || 'No se pudo preparar el video para descargar.', 'error')
         return
+      } finally {
+        setDownloadingVideo(false)
       }
     }
     if (!targetUrl) {
@@ -302,7 +359,7 @@ export function ProjectDetailView({
           )
         }
         if (isNew && batchRemainingCount > 0 && onContinueBatch) {
-          onContinueBatch()
+          onContinueBatch(saved)
         } else {
           onSaved?.(saved)
         }
@@ -353,7 +410,7 @@ export function ProjectDetailView({
       const res = await api.retryPendingSync(project.pending_job_id)
       onNotify?.(res.message, res.synced ? 'success' : 'error')
       if (res.synced) {
-        onSaved?.(res.project)
+        onSaved?.(res.project, project.pending_job_id)
       }
     } catch (err) {
       onNotify?.(err.message, 'error')
@@ -367,7 +424,11 @@ export function ProjectDetailView({
     try {
       await api.deletePendingJob(project.pending_job_id)
       onNotify?.('Borrador temporal eliminado.', 'info')
-      onBack?.(true)
+      if (onDeleted) {
+        onDeleted(project.id)
+      } else {
+        onBack?.(true)
+      }
     } catch (err) {
       onNotify?.(err.message, 'error')
     }
@@ -379,6 +440,8 @@ export function ProjectDetailView({
     ? `${trimResult?.trimmed_info?.width}×${trimResult?.trimmed_info?.height}`
     : project?.resolution
   const fps = isNew ? trimResult?.trimmed_info?.fps : project?.fps
+  const projectThumb = !isNew ? resolveApiUrl(project?.thumbnail_url) : null
+  const canLoadVideo = Boolean(videoStreamUrl || (IS_STANDALONE && project?.video_file_id))
 
   return (
     <div className="space-y-4">
@@ -462,7 +525,7 @@ export function ProjectDetailView({
       <section className="studio-card space-y-4 p-4">
         <div className="flex items-start gap-3.5">
           <div className="w-[104px] shrink-0 space-y-1.5">
-            <div className="overflow-hidden rounded-xl border border-white/10 bg-black">
+            <div className="relative overflow-hidden rounded-xl border border-white/10 bg-black">
               {videoStreamUrl ? (
                 <video
                   src={videoStreamUrl}
@@ -471,21 +534,49 @@ export function ProjectDetailView({
                   preload="metadata"
                   className="aspect-[9/16] w-full bg-black object-contain"
                 />
+              ) : canLoadVideo ? (
+                <button
+                  type="button"
+                  onClick={handleOpenVideoLightbox}
+                  disabled={loadingVideo}
+                  aria-label="Reproducir video"
+                  className="group relative flex aspect-[9/16] w-full items-center justify-center overflow-hidden bg-[#0E0E12]"
+                >
+                  {projectThumb && (
+                    <img
+                      src={projectThumb}
+                      alt={title || 'Vista previa'}
+                      className="h-full w-full object-cover opacity-80 transition group-hover:opacity-95"
+                    />
+                  )}
+                  <span className="absolute flex h-11 w-11 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white backdrop-blur-sm transition group-hover:scale-105 group-hover:bg-emerald-500 group-hover:text-[#04140D]">
+                    {loadingVideo ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <Play className="ml-0.5 h-5 w-5 fill-current" />
+                    )}
+                  </span>
+                </button>
               ) : (
                 <div className="flex aspect-[9/16] w-full items-center justify-center text-xs text-zinc-500">
                   9:16
                 </div>
               )}
             </div>
-            {videoStreamUrl && (
+            {canLoadVideo && (
               <button
                 type="button"
                 id="expand-video-btn"
-                onClick={() => setVideoLightboxOpen(true)}
-                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1 rounded-lg border border-white/10 bg-[#1F1F26] px-2 text-[11px] font-medium text-zinc-200 hover:bg-[#2A2A34]"
+                onClick={handleOpenVideoLightbox}
+                disabled={loadingVideo}
+                className="inline-flex min-h-[34px] w-full items-center justify-center gap-1 rounded-lg border border-white/10 bg-[#1F1F26] px-2 text-[11px] font-medium text-zinc-200 hover:bg-[#2A2A34] disabled:opacity-60"
               >
-                <Maximize2 className="h-3 w-3" />
-                Ver grande
+                {loadingVideo ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Maximize2 className="h-3 w-3" />
+                )}
+                {loadingVideo ? 'Cargando…' : 'Ver grande'}
               </button>
             )}
           </div>
@@ -534,7 +625,7 @@ export function ProjectDetailView({
               type="button"
               id="share-video-native-btn"
               onClick={handleNativeShareVideo}
-              disabled={sharing}
+              disabled={sharing || downloadingVideo}
               className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99] disabled:opacity-60"
             >
               {sharing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Share2 className="h-4 w-4" />}
@@ -545,9 +636,15 @@ export function ProjectDetailView({
               type="button"
               id="download-video-mobile-btn"
               onClick={handleDownloadVideoToPhone}
-              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-sm font-semibold text-[#F4F4F6] transition hover:bg-[#2A2A34] active:scale-[0.99]"
+              disabled={downloadingVideo || sharing}
+              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-sm font-semibold text-[#F4F4F6] transition hover:bg-[#2A2A34] active:scale-[0.99] disabled:opacity-60"
             >
-              {downloadedVideo ? (
+              {downloadingVideo ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                  Descargando de Drive…
+                </>
+              ) : downloadedVideo ? (
                 <>
                   <Check className="h-4 w-4 text-emerald-400 stroke-[2.5]" />
                   Descargando .mp4 ✓
@@ -883,7 +980,11 @@ export function ProjectDetailView({
                         try {
                           const res = await api.deleteProject(project.id)
                           onNotify?.(res.message || 'Video publicado eliminado ✓', 'success')
-                          onBack?.(true)
+                          if (onDeleted) {
+                            onDeleted(project.id)
+                          } else {
+                            onBack?.(true)
+                          }
                         } catch (err) {
                           onNotify?.(err.message, 'error')
                           setDeleting(false)

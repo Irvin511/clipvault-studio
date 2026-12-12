@@ -5,6 +5,7 @@ import {
   disconnectBrowserDrive,
   downloadDriveFileBlob,
   getBrowserDriveStatus,
+  getCachedDriveProjectsList,
   isBrowserDriveConnected,
   listBrowserDriveProjects,
   setStoredClientId,
@@ -255,6 +256,17 @@ const standaloneApi = {
     }
   },
 
+  async getCachedProjects(status = null) {
+    const localRecs = await listLocalProjects()
+    const items = localRecs.map(localRecordToProjectItem)
+    if (isBrowserDriveConnected()) {
+      items.push(...getCachedDriveProjectsList())
+    }
+    const filtered = status ? items.filter((i) => i.status === status) : items
+    filtered.sort((a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''))
+    return filtered
+  },
+
   async listProjects(status = null) {
     const localRecs = await listLocalProjects()
     const items = localRecs.map(localRecordToProjectItem)
@@ -264,7 +276,8 @@ const standaloneApi = {
         const driveItems = await listBrowserDriveProjects()
         items.push(...driveItems)
       } catch {
-        // Keep local IndexedDB items accessible offline
+        // Fall back to cached Drive items so the library stays usable on flaky mobile connections
+        items.push(...getCachedDriveProjectsList())
       }
     }
 
@@ -455,6 +468,10 @@ const backendApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })
+  },
+
+  async getCachedProjects() {
+    return []
   },
 
   listProjects(status = null) {
