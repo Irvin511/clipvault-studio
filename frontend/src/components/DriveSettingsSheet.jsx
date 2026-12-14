@@ -478,7 +478,7 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
 
       {/* PWA Version & 1-Tap Cache Refresh for Mobile */}
       <div className="flex items-center justify-between gap-2 px-1 pt-1 text-[11px] text-zinc-500">
-        <span className="font-mono-code">ClipVault Studio · v12</span>
+        <span className="font-mono-code">ClipVault Studio · v13</span>
         <button
           type="button"
           onClick={async () => {

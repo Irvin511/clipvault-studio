@@ -285,7 +285,7 @@ export async function extractVideoMultimodalEvidence(blob, objectUrl, cutTime, d
         for (const frac of fractions) {
           const t = Math.max(0.1, Math.min(effectiveDur - 0.1, effectiveDur * frac))
           await seekVideoElement(video, t)
-          const dataUrl = drawVideoToJpegDataUrl(video, 360, 0.62)
+          const dataUrl = drawVideoToJpegDataUrl(video, 280, 0.56)
           framesBase64.push(dataUrl.split(',')[1])
         }
         // Also capture the exact final frame just before cutTime to verify zero white flash
@@ -365,7 +365,7 @@ async function discoverAvailableGeminiModels(apiKey) {
     const res = await fetchWithTimeout(
       `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
       {},
-      15000
+      25000
     )
     if (!res.ok) {
       let apiMsg = ''
@@ -404,7 +404,7 @@ async function discoverAvailableGeminiModels(apiKey) {
   }
 }
 
-async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
+async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutMs = 120000 } = {}) {
   const apiKey = String(apiKeyOverride || getStoredGeminiApiKey()).replace(/\s+/g, '')
   if (!apiKey) {
     throw new Error('Primero guarda tu API Key gratuita de Google AI Studio (Gemini).')
@@ -420,32 +420,57 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         model
       )}:generateContent?key=${encodeURIComponent(apiKey)}`
-      const res = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts }],
-            generationConfig: {
-              temperature: 0.1,
-              maxOutputTokens: 65536,
-              responseMimeType: 'application/json',
-            },
-          }),
-        },
-        75000
-      )
 
+      const postRequest = (disableThinking) => {
+        const generationConfig = {
+          temperature: 0.1,
+          maxOutputTokens: 65536,
+          responseMimeType: 'application/json',
+        }
+        if (disableThinking) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 }
+        }
+        return fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts }],
+              generationConfig,
+            }),
+          },
+          timeoutMs
+        )
+      }
+
+      // Try fast non-thinking mode first (drops latency from ~60s to ~2-4s on Flash models!)
+      let res = await postRequest(true)
+      let apiMsg = ''
       if (!res.ok) {
-        let msg = `Error de Gemini API (${res.status})`
-        let apiMsg = ''
         try {
           const errJson = await res.json()
           apiMsg = errJson?.error?.message || ''
         } catch {
           // ignore JSON error
         }
+        // If this model doesn't support thinkingBudget: 0, retry immediately without thinkingConfig
+        if (res.status === 400 && /thinking/i.test(apiMsg)) {
+          res = await postRequest(false)
+          apiMsg = ''
+          if (!res.ok) {
+            try {
+              const errJson = await res.json()
+              apiMsg = errJson?.error?.message || ''
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      if (!res.ok) {
+        let msg = `Error de Gemini API (${res.status})`
         if (res.status === 400 && /API key/i.test(apiMsg)) {
           throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
         }
@@ -633,8 +658,8 @@ ${trimmed}
 export async function matchVideosWithMetadataPacks(videoItems, textPacks, onProgress) {
   if (!videoItems.length) return []
 
-  // Process in chunks of up to 8 videos to stay safely within Gemini inline payload limits
-  const chunkSize = 8
+  // Chunks of 5 videos keep each mobile upload under ~1 MB and super fast
+  const chunkSize = 5
   const usedPackIndices = new Set()
   const finalMatches = new Map()
 
@@ -666,14 +691,15 @@ export async function matchVideosWithMetadataPacks(videoItems, textPacks, onProg
       )
       .join('\n\n')
 
-    const parts = [
-      {
-        text: `Eres un experto en emparejar videos verticales con sus textos de publicación (Título, Descripción y Mensaje fijado).
+    const buildChunkParts = (includeAudio) => {
+      const parts = [
+        {
+          text: `Eres un experto en emparejar videos verticales con sus textos de publicación (Título, Descripción y Mensaje fijado).
 A continuación recibirás ${chunk.length} videos (identificados como VIDEO_0, VIDEO_1, ...). De cada video te entrego:
-- 2 a 4 capturas de pantalla (diapositivas, fotos, texto en pantalla).
-- Un clip de audio con la voz narrada del video (cuando está disponible).
+- Nombre del archivo y 2 a 3 capturas de pantalla (diapositivas, fotos, texto en pantalla).
+${includeAudio ? '- Un clip de audio con la voz narrada del video (cuando está disponible).' : ''}
 
-IMPORTANTE: Algunos videos se identifican principalmente por lo que DICE LA VOZ en el audio, y otros por las FOTOS o TEXTO EN PANTALLA. Analiza AMBOS (audio + imágenes) con mucha atención.
+IMPORTANTE: Analiza el nombre del archivo, las FOTOS/TEXTO EN PANTALLA${includeAudio ? ' y lo que DICE LA VOZ en el audio' : ''} con mucha atención.
 
 Aquí están los paquetes de texto disponibles para asignar:
 ${packSummaryText || '(No hay paquetes de texto; solo identifica el tema y canal de cada video.)'}
@@ -697,32 +723,52 @@ Devuelve EXCLUSIVAMENTE este JSON:
     }
   ]
 }`,
-      },
-    ]
+        },
+      ]
 
-    for (const item of chunk) {
-      parts.push({
-        text: `\n=== VIDEO_${item.video_index} (archivo: ${item.filename}) ===`,
-      })
-      for (const frameB64 of item.evidence?.framesBase64 || []) {
+      for (const item of chunk) {
         parts.push({
-          inlineData: {
-            mimeType: 'image/jpeg',
-            data: frameB64,
-          },
+          text: `\n=== VIDEO_${item.video_index} (archivo: ${item.filename}) ===`,
         })
+        for (const frameB64 of item.evidence?.framesBase64 || []) {
+          parts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: frameB64,
+            },
+          })
+        }
+        if (includeAudio && item.evidence?.audioBase64) {
+          parts.push({
+            inlineData: {
+              mimeType: 'audio/wav',
+              data: item.evidence.audioBase64,
+            },
+          })
+        }
       }
-      if (item.evidence?.audioBase64) {
-        parts.push({
-          inlineData: {
-            mimeType: 'audio/wav',
-            data: item.evidence.audioBase64,
-          },
-        })
-      }
+      return parts
     }
 
-    const resp = await callGeminiJson(parts, null, { onStatus: onProgress })
+    let resp
+    try {
+      resp = await callGeminiJson(buildChunkParts(true), null, {
+        onStatus: onProgress,
+        timeoutMs: 90000,
+      })
+    } catch (err) {
+      // On slow mobile uplinks, automatically retry lightweight mode (images + filenames only)
+      const hasAnyAudio = chunk.some((it) => Boolean(it.evidence?.audioBase64))
+      if (hasAnyAudio && /Tiempo agotado|conectar con Google Gemini/i.test(err?.message || '')) {
+        onProgress?.('Conexión lenta con audio — reintentando en modo rápido (imágenes + nombres)…')
+        resp = await callGeminiJson(buildChunkParts(false), null, {
+          onStatus: onProgress,
+          timeoutMs: 60000,
+        })
+      } else {
+        throw err
+      }
+    }
     const rawMatches = Array.isArray(resp?.matches) ? resp.matches : []
 
     // Sort by confidence descending so if Gemini accidentally picks the same pack twice,

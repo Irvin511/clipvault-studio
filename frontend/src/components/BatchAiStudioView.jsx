@@ -201,8 +201,8 @@ export function BatchAiStudioView({
     const prepared = []
     const createdIds = []
     const totalCount = selectedFiles.length
-    const maxAudioSec = totalCount > 20 ? 8 : totalCount > 8 ? 10 : 14
-    const frameCount = totalCount > 20 ? 2 : totalCount > 8 ? 3 : 4
+    const maxAudioSec = totalCount > 12 ? 7 : 9
+    const frameCount = totalCount > 12 ? 2 : 3
 
     try {
       // Step 1: Register each video, detect white outro, and extract multimodal evidence (frames + voice clip)
