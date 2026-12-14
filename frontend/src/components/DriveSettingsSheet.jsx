@@ -4,21 +4,32 @@ import {
   CheckCircle2,
   Copy,
   Database,
+  ExternalLink,
   FolderCog,
   HardDrive,
   KeyRound,
   Link2,
+  Loader2,
   LogOut,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Terminal,
 } from 'lucide-react'
 import { api, IS_STANDALONE } from '../api/client'
+import {
+  getStoredGeminiApiKey,
+  setStoredGeminiApiKey,
+  verifyGeminiApiKey,
+} from '../engine/geminiBatchMatcher'
 import { copyTextToClipboard, formatBytes } from '../utils/format'
 
 export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
   const [rootFolder, setRootFolder] = useState(driveStatus?.root_folder_name || 'ClipVault_Videos')
   const [clientIdInput, setClientIdInput] = useState(driveStatus?.client_id || '')
+  const [geminiKeyInput, setGeminiKeyInput] = useState(() => getStoredGeminiApiKey())
+  const [geminiKeySaved, setGeminiKeySaved] = useState(() => Boolean(getStoredGeminiApiKey()))
+  const [savingGeminiKey, setSavingGeminiKey] = useState(false)
   const [savingFolder, setSavingFolder] = useState(false)
   const [savingClientId, setSavingClientId] = useState(false)
   const [connecting, setConnecting] = useState(false)
@@ -265,6 +276,89 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
             </ol>
           </div>
         ) : null}
+      </section>
+
+      {/* Gemini IA (Modo Lote Inteligente) API Key Card */}
+      <section className="studio-card space-y-3.5 p-5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12">
+              <Sparkles className="h-5 w-5 text-emerald-400" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[#F4F4F6]">Gemini IA (Modo Lote Inteligente)</h2>
+              <p className="text-xs text-zinc-400">
+                Empareja automáticamente tus videos (por voz e imágenes) con sus títulos y descripciones.
+              </p>
+            </div>
+          </div>
+          <span
+            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium ${
+              geminiKeySaved
+                ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-300'
+                : 'border-white/10 bg-white/[0.05] text-zinc-400'
+            }`}
+          >
+            {geminiKeySaved ? 'Activa' : 'Opcional'}
+          </span>
+        </div>
+
+        <p className="text-xs leading-relaxed text-zinc-400">
+          Crea tu clave gratuita en 30 segundos en{' '}
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 font-semibold text-emerald-400 underline"
+          >
+            aistudio.google.com/apikey
+            <ExternalLink className="h-3 w-3" />
+          </a>{' '}
+          y pégala aquí (se guarda solo en tu dispositivo):
+        </p>
+
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault()
+            const clean = geminiKeyInput.trim()
+            if (!clean) {
+              setStoredGeminiApiKey('')
+              setGeminiKeySaved(false)
+              onNotify?.('API Key de Gemini eliminada de este dispositivo.', 'info')
+              return
+            }
+            setSavingGeminiKey(true)
+            try {
+              await verifyGeminiApiKey(clean)
+              setStoredGeminiApiKey(clean)
+              setGeminiKeySaved(true)
+              onNotify?.('Gemini API Key verificada y guardada ✓', 'success')
+            } catch (err) {
+              onNotify?.(err.message || 'No se pudo verificar la API Key.', 'error')
+            } finally {
+              setSavingGeminiKey(false)
+            }
+          }}
+          className="flex flex-col gap-2.5 sm:flex-row"
+        >
+          <input
+            type="password"
+            value={geminiKeyInput}
+            onChange={(e) => setGeminiKeyInput(e.target.value)}
+            placeholder="AIzaSy..."
+            autoComplete="off"
+            aria-label="Gemini API Key"
+            className="font-mono-code min-h-[48px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3.5 text-xs text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={savingGeminiKey}
+            className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] transition hover:bg-emerald-400 disabled:opacity-50"
+          >
+            {savingGeminiKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+            {savingGeminiKey ? 'Verificando…' : 'Guardar API Key'}
+          </button>
+        </form>
       </section>
 
       {/* Root folder configuration */}

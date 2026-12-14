@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { CheckCircle2, Download, FolderKanban, Plus } from 'lucide-react'
 import { api } from './api/client'
+import { BatchAiStudioView } from './components/BatchAiStudioView'
 import { DriveBrowserModal } from './components/DriveBrowserModal'
 import { DriveSettingsSheet } from './components/DriveSettingsSheet'
 import { LibraryView } from './components/LibraryView'
@@ -322,6 +323,7 @@ export default function App() {
         ) : activeTab === 'studio' ? (
           <VideoTrimmerView
             onOpenDriveBrowser={() => setDriveBrowserOpen(true)}
+            onOpenBatchAi={() => switchTab('batch_ai')}
             externalVideo={driveImportedVideo}
             onClearExternalVideo={() => setDriveImportedVideo(null)}
             pendingBatchFile={pendingBatchFile}
@@ -330,6 +332,14 @@ export default function App() {
             onStartBatch={handleStartBatch}
             onCancelBatch={handleCancelBatch}
             onProceedToMetadata={(trimResult) => setDetailState({ mode: 'create', trimResult })}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'batch_ai' ? (
+          <BatchAiStudioView
+            driveStatus={driveStatus}
+            onBack={() => switchTab('studio')}
+            onProjectCreated={(savedProject) => upsertProjectInState(savedProject)}
+            onDoneGoRepository={() => switchTab('repository')}
             onNotify={showToast}
           />
         ) : (

@@ -25,6 +25,7 @@ const FINE_STEPS = [
 
 export function VideoTrimmerView({
   onOpenDriveBrowser,
+  onOpenBatchAi,
   externalVideo,
   onClearExternalVideo,
   pendingBatchFile,
@@ -270,6 +271,32 @@ export function VideoTrimmerView({
           className="hidden"
           id="local-video-upload-input"
         />
+
+        {onOpenBatchAi && (
+          <button
+            type="button"
+            id="open-batch-ai-btn"
+            onClick={onOpenBatchAi}
+            className="group flex w-full items-center gap-4 rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/18 via-[#16161A] to-[#16161A] p-5 text-left transition hover:border-emerald-400/60 hover:from-emerald-500/24 active:scale-[0.99]"
+          >
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-emerald-500 text-[#04140D] shadow-lg shadow-emerald-950/50 transition group-hover:scale-105">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="text-base font-bold text-[#F4F4F6]">Modo Lote Inteligente con IA</h2>
+                <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                  Nuevo
+                </span>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-zinc-300">
+                Sube varios videos de golpe, pega todos tus Títulos + Descripciones + Mensajes fijados y la IA identifica
+                cuál va con cuál (por voz e imágenes), los recorta y los guarda en Drive.
+              </p>
+            </div>
+            <ArrowRight className="h-5 w-5 shrink-0 text-emerald-400 transition group-hover:translate-x-0.5" />
+          </button>
+        )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <button
