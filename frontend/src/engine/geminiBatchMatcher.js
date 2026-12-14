@@ -1,6 +1,13 @@
 const GEMINI_KEY_STORAGE = 'clipvault_gemini_api_key_v1'
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash']
+const FALLBACK_GEMINI_MODELS = [
+  'gemini-flash-latest',
+  'gemini-2.5-flash',
+  'gemini-3.0-flash',
+  'gemini-2.5-flash-lite',
+]
 const VALID_CHANNELS = ['Psicología', 'Ciencia Perruna', 'Snack Paw']
+
+let cachedDiscovery = { apiKey: null, models: null, workingModel: null }
 
 export function getStoredGeminiApiKey() {
   try {
@@ -12,6 +19,7 @@ export function getStoredGeminiApiKey() {
 
 export function setStoredGeminiApiKey(apiKey) {
   const clean = (apiKey || '').trim()
+  cachedDiscovery = { apiKey: null, models: null, workingModel: null }
   try {
     if (clean) {
       localStorage.setItem(GEMINI_KEY_STORAGE, clean)
@@ -260,17 +268,106 @@ function parseJsonResponseText(text) {
   return JSON.parse(cleaned)
 }
 
+function scoreGeminiModelId(id) {
+  const lower = id.toLowerCase()
+  // Exclude non-general or specialized models
+  if (
+    /embedding|tts|image|imagen|veo|aqa|robotics|computer-use|deep-research|learnlm|gemma|live|native-audio|thinking/.test(
+      lower
+    )
+  ) {
+    return -1
+  }
+  if (!lower.startsWith('gemini-')) return -1
+
+  let score = 0
+  if (lower === 'gemini-flash-latest') {
+    score += 950
+  }
+  if (lower.includes('flash')) score += 500
+  else if (lower.includes('pro')) score += 200
+
+  // Prefer newest version number (e.g. gemini-3.8-flash > gemini-3.0-flash > gemini-2.5-flash)
+  const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/)
+  if (verMatch) {
+    const major = Number(verMatch[1]) || 0
+    const minor = Number(verMatch[2]) || 0
+    score += major * 100 + minor * 10
+  }
+
+  // Prefer standard flash over lite, and stable over preview/exp/dated snapshots
+  if (lower.includes('lite')) score -= 35
+  if (lower.includes('preview') || lower.includes('exp')) score -= 18
+  if (/-\d{3}$|-\d{2}-\d{4}/.test(lower)) score -= 8
+
+  return score
+}
+
+async function discoverAvailableGeminiModels(apiKey) {
+  if (cachedDiscovery.apiKey === apiKey && cachedDiscovery.models?.length) {
+    if (cachedDiscovery.workingModel) {
+      return [
+        cachedDiscovery.workingModel,
+        ...cachedDiscovery.models.filter((m) => m !== cachedDiscovery.workingModel),
+      ]
+    }
+    return cachedDiscovery.models
+  }
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+    )
+    if (!res.ok) {
+      let apiMsg = ''
+      try {
+        const errJson = await res.json()
+        apiMsg = errJson?.error?.message || ''
+      } catch {
+        // ignore
+      }
+      if (res.status === 400 && /API key/i.test(apiMsg)) {
+        throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
+      }
+      if (res.status === 403) {
+        throw new Error('Acceso denegado a Gemini API. Verifica que tu API Key esté activa.')
+      }
+      return FALLBACK_GEMINI_MODELS
+    }
+
+    const data = await res.json()
+    const ranked = (data.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .map((id) => ({ id, score: scoreGeminiModelId(id) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.id)
+
+    const merged = [...new Set([...ranked, ...FALLBACK_GEMINI_MODELS])]
+    cachedDiscovery = { apiKey, models: merged, workingModel: null }
+    return merged
+  } catch (err) {
+    if (err instanceof Error && /API Key|Acceso denegado/.test(err.message)) {
+      throw err
+    }
+    return FALLBACK_GEMINI_MODELS
+  }
+}
+
 async function callGeminiJson(parts, apiKeyOverride = null) {
   const apiKey = (apiKeyOverride || getStoredGeminiApiKey()).trim()
   if (!apiKey) {
     throw new Error('Primero guarda tu API Key gratuita de Google AI Studio (Gemini).')
   }
 
+  const candidateModels = (await discoverAvailableGeminiModels(apiKey)).slice(0, 6)
   let lastError = null
-  for (const model of GEMINI_MODELS) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-      apiKey
-    )}`
+
+  for (const model of candidateModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -285,27 +382,35 @@ async function callGeminiJson(parts, apiKeyOverride = null) {
 
     if (!res.ok) {
       let msg = `Error de Gemini API (${res.status})`
+      let apiMsg = ''
       try {
         const errJson = await res.json()
-        const apiMsg = errJson?.error?.message
-        if (res.status === 400 && /API key/i.test(apiMsg || '')) {
-          throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
-        }
-        if (res.status === 403) {
-          throw new Error('Acceso denegado a Gemini API. Verifica que tu API Key esté activa.')
-        }
-        if (res.status === 429) {
-          throw new Error('Límite temporal de peticiones de Gemini alcanzado. Espera 30 segundos y reintenta.')
-        }
-        if (apiMsg) msg = apiMsg
-      } catch (e) {
-        if (e instanceof Error && /API Key|Acceso denegado|Límite temporal/.test(e.message)) {
-          throw e
-        }
+        apiMsg = errJson?.error?.message || ''
+      } catch {
+        // ignore JSON error
       }
+      if (res.status === 400 && /API key/i.test(apiMsg)) {
+        throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
+      }
+      if (res.status === 403) {
+        throw new Error('Acceso denegado a Gemini API. Verifica que tu API Key esté activa.')
+      }
+      if (res.status === 429) {
+        lastError = new Error(
+          'Límite temporal de peticiones de Gemini alcanzado. Espera 30 segundos y reintenta.'
+        )
+        // Try next available model (e.g. flash-lite) before failing on quota!
+        continue
+      }
+      if (apiMsg) msg = apiMsg
       lastError = new Error(msg)
-      // Fallback to next model only on 404/model-not-found or 503
-      if (res.status === 404 || res.status === 503) {
+
+      // Try next discovered model when a model is deprecated, not found, or temporarily overloaded
+      if (
+        res.status === 404 ||
+        res.status === 503 ||
+        /no longer available|not found|not supported|deprecated/i.test(apiMsg)
+      ) {
         continue
       }
       throw lastError
@@ -317,7 +422,11 @@ async function callGeminiJson(parts, apiKeyOverride = null) {
       .join('')
       .trim()
     if (!rawText) {
-      throw new Error('Gemini devolvió una respuesta vacía. Intenta de nuevo.')
+      lastError = new Error('Gemini devolvió una respuesta vacía. Intenta de nuevo.')
+      continue
+    }
+    if (cachedDiscovery.apiKey === apiKey) {
+      cachedDiscovery.workingModel = model
     }
     return parseJsonResponseText(rawText)
   }
