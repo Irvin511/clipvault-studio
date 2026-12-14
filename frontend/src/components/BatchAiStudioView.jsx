@@ -13,6 +13,7 @@ import {
   KeyRound,
   Loader2,
   Play,
+  RefreshCw,
   Scissors,
   Sparkles,
   Trash2,
@@ -31,7 +32,7 @@ import {
   setStoredGeminiApiKey,
   verifyGeminiApiKey,
 } from '../engine/geminiBatchMatcher'
-import { getActiveVideoRecord, releaseActiveVideos } from '../engine/localVideoEngine'
+import { getActiveVideoRecord, releaseActiveVideos, resetFfmpegInstance } from '../engine/localVideoEngine'
 import { formatBytes } from '../utils/format'
 import { CHANNEL_OPTIONS, ChannelBadge, STATUS_OPTIONS } from './StatusBadge'
 
@@ -85,6 +86,7 @@ export function BatchAiStudioView({
 
   const [textPacks, setTextPacks] = useState([])
   const [batchItems, setBatchItems] = useState([])
+  const [confirmFilter, setConfirmFilter] = useState('all') // all | review | unmatched
   const [expandedCards, setExpandedCards] = useState({})
   const [generatingId, setGeneratingId] = useState(null)
   const [scheduleStartDate, setScheduleStartDate] = useState('')
@@ -92,6 +94,25 @@ export function BatchAiStudioView({
 
   const [saveResults, setSaveResults] = useState([]) // [{ id, title, state: 'pending'|'trimming'|'uploading'|'done'|'error', detail }]
   const activeVideoIdsRef = useRef([])
+
+  // Keep phone/tablet screen awake while long 20-50 video batches are analyzing or uploading
+  useEffect(() => {
+    if (stage !== 'processing' && stage !== 'saving') return undefined
+    let wakeLock = null
+    if (typeof navigator !== 'undefined' && navigator.wakeLock?.request) {
+      navigator.wakeLock
+        .request('screen')
+        .then((lock) => {
+          wakeLock = lock
+        })
+        .catch(() => {})
+    }
+    return () => {
+      if (wakeLock) {
+        wakeLock.release().catch(() => {})
+      }
+    }
+  }, [stage])
 
   useEffect(() => {
     return () => {
@@ -170,8 +191,9 @@ export function BatchAiStudioView({
 
     const prepared = []
     const createdIds = []
-    const maxAudioSec = selectedFiles.length > 8 ? 10 : 14
-    const frameCount = selectedFiles.length > 8 ? 3 : 4
+    const totalCount = selectedFiles.length
+    const maxAudioSec = totalCount > 20 ? 8 : totalCount > 8 ? 10 : 14
+    const frameCount = totalCount > 20 ? 2 : totalCount > 8 ? 3 : 4
 
     try {
       // Step 1: Register each video, detect white outro, and extract multimodal evidence (frames + voice clip)
@@ -228,7 +250,7 @@ export function BatchAiStudioView({
       }
 
       // Step 3: Match videos (frames + voice audio) with the parsed text packs
-      setProgressPercent(80)
+      setProgressPercent(78)
       setProgressTitle('3/3 · Identificando qué texto va con cada video')
       setProgressDetail('Escuchando la voz y leyendo las imágenes de tus videos…')
       const matches = await matchVideosWithMetadataPacks(prepared, parsedPacks, (msg) => {
@@ -238,11 +260,13 @@ export function BatchAiStudioView({
       const packByIndex = new Map(parsedPacks.map((p) => [p.pack_index, p]))
       const matchByVideo = new Map(matches.map((m) => [m.video_index, m]))
 
+      // Release base64 frames + WAV buffers from RAM immediately after matching (huge RAM win on 20-50+ videos!)
       const combinedItems = prepared.map((item) => {
         const match = matchByVideo.get(item.video_index)
         const pack = match?.pack_index != null ? packByIndex.get(match.pack_index) : null
         return {
           ...item,
+          evidence: null,
           packIndex: pack ? pack.pack_index : null,
           confidence: match?.confidence ?? 0,
           matchReason: match?.reason || '',
@@ -258,6 +282,7 @@ export function BatchAiStudioView({
 
       setTextPacks(parsedPacks)
       setBatchItems(combinedItems)
+      setConfirmFilter('all')
       setProgressPercent(100)
       setStage('confirm')
       onNotify?.(
@@ -361,7 +386,18 @@ export function BatchAiStudioView({
   const handleGenerateAiForOne = async (item) => {
     setGeneratingId(item.video_id)
     try {
-      const generated = await generateMetadataForSingleVideo(item.evidence, item.filename)
+      let evidence = item.evidence
+      if (!evidence) {
+        const rec = getActiveVideoRecord(item.video_id)
+        evidence = await extractVideoMultimodalEvidence(
+          rec?.blob || null,
+          rec?.url || item.stream_url,
+          item.cutTime,
+          item.origDuration,
+          { maxAudioSeconds: 14, frameCount: 4 }
+        )
+      }
+      const generated = await generateMetadataForSingleVideo(evidence, item.filename)
       updateItem(item.video_id, {
         title: generated.title || item.title,
         description: generated.description || item.description,
@@ -398,21 +434,31 @@ export function BatchAiStudioView({
     setBatchItems((prev) => prev.filter((it) => it.video_id !== videoId))
   }
 
-  const handleExecuteTrimAndSaveAll = async () => {
-    const activeItems = batchItems.filter((it) => it.included)
+  const handleExecuteTrimAndSaveAll = async (onlyIds = null) => {
+    const idFilter = onlyIds ? new Set(onlyIds) : null
+    const activeItems = batchItems.filter(
+      (it) => it.included && (!idFilter || idFilter.has(it.video_id))
+    )
     if (!activeItems.length) {
       onNotify?.('No hay videos en el lote para guardar.', 'error')
       return
     }
 
     setStage('saving')
-    const initialLog = activeItems.map((it) => ({
-      id: it.video_id,
-      title: it.title.trim() || defaultTitleFromFilename(it.filename),
-      state: 'pending',
-      detail: 'En espera…',
-    }))
-    setSaveResults(initialLog)
+    if (idFilter) {
+      setSaveResults((prev) =>
+        prev.map((r) => (idFilter.has(r.id) ? { ...r, state: 'pending', detail: 'Reintentando…' } : r))
+      )
+    } else {
+      setSaveResults(
+        activeItems.map((it) => ({
+          id: it.video_id,
+          title: it.title.trim() || defaultTitleFromFilename(it.filename),
+          state: 'pending',
+          detail: 'En espera…',
+        }))
+      )
+    }
 
     const updateLog = (id, state, detail) => {
       setSaveResults((prev) => prev.map((r) => (r.id === id ? { ...r, state, detail } : r)))
@@ -420,7 +466,17 @@ export function BatchAiStudioView({
 
     let okCount = 0
     let errorCount = 0
+    let trimsSinceReset = 0
+    let pendingUploadPromise = null
 
+    const flushPendingUpload = async () => {
+      if (!pendingUploadPromise) return
+      const p = pendingUploadPromise
+      pendingUploadPromise = null
+      await p
+    }
+
+    // Pipeline FFmpeg trimming with Google Drive uploading (max 1 upload in flight so RAM stays flat!)
     for (let i = 0; i < activeItems.length; i += 1) {
       const item = activeItems[i]
       const cleanTitle = item.title.trim() || defaultTitleFromFilename(item.filename)
@@ -441,9 +497,18 @@ export function BatchAiStudioView({
             trimmed_info: orig,
           }
         } else {
+          // Recycle FFmpeg WASM every 10 trims to prevent heap fragmentation on 20-50+ video batches
+          if (trimsSinceReset >= 10) {
+            resetFfmpegInstance()
+            trimsSinceReset = 0
+          }
           updateLog(item.video_id, 'trimming', `Recortando cortinilla en ${item.cutTime.toFixed(2)}s…`)
           trimResult = await api.trimVideo(item.video_id, item.cutTime, 'auto')
+          trimsSinceReset += 1
         }
+
+        // Wait for previous item's Drive upload before starting this upload (keeps max 1 upload in flight)
+        await flushPendingUpload()
 
         updateLog(
           item.video_id,
@@ -451,7 +516,7 @@ export function BatchAiStudioView({
           driveStatus?.connected ? 'Subiendo a Google Drive…' : 'Guardando en Repositorio local…'
         )
 
-        const savedRes = await api.saveProject({
+        const payload = {
           trimmed_video_id: trimResult.trimmed_video_id,
           source_video_id: trimResult.source_video_id,
           original_filename: item.filename,
@@ -470,32 +535,44 @@ export function BatchAiStudioView({
           resolution: `${trimResult.trimmed_info.width}x${trimResult.trimmed_info.height}`,
           fps: trimResult.trimmed_info.fps,
           root_folder_name: driveStatus?.root_folder_name,
-        })
-
-        activeVideoIdsRef.current = activeVideoIdsRef.current.filter(
-          (id) => id !== item.video_id && id !== trimResult.trimmed_video_id
-        )
-
-        if (savedRes?.project) {
-          onProjectCreated?.(savedRes.project)
         }
-        okCount += 1
-        updateLog(
-          item.video_id,
-          'done',
-          savedRes.synced ? 'Guardado en Google Drive ✓' : 'Guardado en caché local ✓'
-        )
+
+        pendingUploadPromise = (async () => {
+          try {
+            const savedRes = await api.saveProject(payload)
+            activeVideoIdsRef.current = activeVideoIdsRef.current.filter(
+              (id) => id !== item.video_id && id !== trimResult.trimmed_video_id
+            )
+            if (savedRes?.project) {
+              onProjectCreated?.(savedRes.project)
+            }
+            okCount += 1
+            updateLog(
+              item.video_id,
+              'done',
+              savedRes.synced ? 'Guardado en Google Drive ✓' : 'Guardado en caché local ✓'
+            )
+          } catch (uploadErr) {
+            errorCount += 1
+            updateLog(item.video_id, 'error', uploadErr.message || 'Error al subir a Drive')
+          }
+        })()
       } catch (err) {
         errorCount += 1
-        updateLog(item.video_id, 'error', err.message || 'Error al procesar/guardar')
+        updateLog(item.video_id, 'error', err.message || 'Error al recortar')
       }
+    }
+
+    await flushPendingUpload()
+    if (trimsSinceReset > 0) {
+      resetFfmpegInstance()
     }
 
     setStage('done')
     if (errorCount === 0) {
       onNotify?.(`¡Listo! ${okCount} videos recortados y guardados ✓`, 'success')
     } else {
-      onNotify?.(`${okCount} guardados y ${errorCount} con error. Revisa el resumen.`, 'info')
+      onNotify?.(`${okCount} guardados y ${errorCount} con error. Puedes reintentar solo los fallidos.`, 'info')
     }
   }
 
@@ -782,7 +859,11 @@ export function BatchAiStudioView({
   // ---- STAGE 4 & 5: Saving Progress & Completion ----
   if (stage === 'saving' || stage === 'done') {
     const doneCount = saveResults.filter((r) => r.state === 'done').length
-    const errorCount = saveResults.filter((r) => r.state === 'error').length
+    const failedRows = saveResults.filter((r) => r.state === 'error')
+    const errorCount = failedRows.length
+    const finishedCount = doneCount + errorCount
+    const savePct = saveResults.length ? Math.round((finishedCount / saveResults.length) * 100) : 0
+
     return (
       <div className="space-y-4">
         <div className="studio-card space-y-4 p-5">
@@ -798,25 +879,36 @@ export function BatchAiStudioView({
                 <Loader2 className="h-6 w-6 animate-spin" />
               )}
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <h1 className="text-base font-bold text-[#F4F4F6]">
                 {stage === 'done'
                   ? `¡Lote completado! (${doneCount}/${saveResults.length})`
-                  : 'Recortando y guardando tus videos…'}
+                  : `Procesando y guardando (${finishedCount}/${saveResults.length})…`}
               </h1>
               <p className="text-xs text-zinc-400">
                 {stage === 'done'
                   ? errorCount > 0
-                    ? `${errorCount} video(s) tuvieron error.`
+                    ? `${errorCount} video(s) tuvieron error. Puedes reintentar solo esos.`
                     : driveStatus?.connected
                       ? 'Todos los videos y sus textos ya están organizados en Google Drive.'
                       : 'Todos los videos quedaron guardados en tu repositorio local.'
-                  : 'No cierres la app mientras termina el lote.'}
+                  : 'Mantén la app abierta (pantalla activa automáticamente mientras termina el lote).'}
               </p>
             </div>
           </div>
 
-          <div className="space-y-2">
+          {/* Overall batch save progress bar */}
+          <div className="space-y-1">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                style={{ width: `${Math.max(4, savePct)}%` }}
+              />
+            </div>
+            <p className="font-mono-code text-right text-[11px] text-zinc-500">{savePct}%</p>
+          </div>
+
+          <div className="max-h-[48vh] space-y-2 overflow-y-auto pr-1">
             {saveResults.map((row, idx) => (
               <div
                 key={row.id}
@@ -854,15 +946,28 @@ export function BatchAiStudioView({
           </div>
 
           {stage === 'done' && (
-            <button
-              type="button"
-              id="batch-ai-go-repo-btn"
-              onClick={onDoneGoRepository}
-              className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] hover:bg-emerald-400"
-            >
-              <Check className="h-5 w-5 stroke-[2.5]" />
-              Ir al Repositorio
-            </button>
+            <div className="space-y-2">
+              {errorCount > 0 && (
+                <button
+                  type="button"
+                  id="batch-ai-retry-failed-btn"
+                  onClick={() => handleExecuteTrimAndSaveAll(failedRows.map((r) => r.id))}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 text-sm font-bold text-amber-200 hover:bg-amber-500/25"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Reintentar solo los que fallaron ({errorCount})
+                </button>
+              )}
+              <button
+                type="button"
+                id="batch-ai-go-repo-btn"
+                onClick={onDoneGoRepository}
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] hover:bg-emerald-400"
+              >
+                <Check className="h-5 w-5 stroke-[2.5]" />
+                Ir al Repositorio
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -871,6 +976,15 @@ export function BatchAiStudioView({
 
   // ---- STAGE 3: Confirmation & Quick-Fix Screen ----
   const matchedCount = batchItems.filter((it) => it.packIndex !== null).length
+  const reviewCount = batchItems.filter(
+    (it) => it.packIndex === null || it.confidence < 0.75
+  ).length
+  const unmatchedCount = batchItems.filter((it) => it.packIndex === null).length
+  const displayedBatchItems = batchItems.filter((it) => {
+    if (confirmFilter === 'review') return it.packIndex === null || it.confidence < 0.75
+    if (confirmFilter === 'unmatched') return it.packIndex === null
+    return true
+  })
 
   return (
     <div className="space-y-4">
@@ -898,6 +1012,47 @@ export function BatchAiStudioView({
         </p>
       </div>
 
+      {/* Quick Filter Pills for Large Batches (20-50+ videos) */}
+      {(batchItems.length > 4 || reviewCount > 0) && (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setConfirmFilter('all')}
+            className={`min-h-[40px] rounded-xl border px-3 text-xs font-semibold transition ${
+              confirmFilter === 'all'
+                ? 'border-emerald-500 bg-emerald-500 text-[#04140D]'
+                : 'border-white/10 bg-[#16161A] text-zinc-300 hover:border-white/20'
+            }`}
+          >
+            Todos ({batchItems.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setConfirmFilter('review')}
+            className={`min-h-[40px] rounded-xl border px-3 text-xs font-semibold transition ${
+              confirmFilter === 'review'
+                ? 'border-amber-400 bg-amber-400 text-[#1A1200]'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+            }`}
+          >
+            Revisar ({reviewCount})
+          </button>
+          {unmatchedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmFilter('unmatched')}
+              className={`min-h-[40px] rounded-xl border px-3 text-xs font-semibold transition ${
+                confirmFilter === 'unmatched'
+                  ? 'border-white/40 bg-white/20 text-white'
+                  : 'border-white/10 bg-[#16161A] text-zinc-300 hover:border-white/20'
+              }`}
+            >
+              Sin texto ({unmatchedCount})
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Optional 1-Tap Staggered Date Scheduler */}
       <section className="studio-card flex flex-wrap items-center gap-2 p-3.5">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
@@ -924,7 +1079,13 @@ export function BatchAiStudioView({
 
       {/* Per-Video Confirmation Cards */}
       <div className="space-y-3">
-        {batchItems.map((item, idx) => {
+        {displayedBatchItems.length === 0 && (
+          <div className="studio-card p-6 text-center text-xs text-zinc-400">
+            ¡Excelente! No hay videos pendientes en este filtro. Toca &ldquo;Todos&rdquo; o guarda el lote abajo.
+          </div>
+        )}
+        {displayedBatchItems.map((item) => {
+          const idx = item.video_index
           const isExpanded = Boolean(expandedCards[item.video_id])
           const highConf = item.packIndex !== null && item.confidence >= 0.75
           const medConf = item.packIndex !== null && item.confidence > 0 && item.confidence < 0.75
@@ -1181,7 +1342,7 @@ export function BatchAiStudioView({
           <button
             type="button"
             id="batch-ai-confirm-save-all-btn"
-            onClick={handleExecuteTrimAndSaveAll}
+            onClick={() => handleExecuteTrimAndSaveAll()}
             className="inline-flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-5 text-sm font-bold text-[#04140D] shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-400 active:scale-[0.99]"
           >
             <CloudUpload className="h-5 w-5" />

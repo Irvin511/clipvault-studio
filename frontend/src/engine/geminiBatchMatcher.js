@@ -257,7 +257,11 @@ export async function extractVideoMultimodalEvidence(blob, objectUrl, cutTime, d
       const video = await loadOffscreenVideo(objectUrl)
       try {
         const fractions =
-          frameCount === 3 ? [0.14, 0.48, 0.8] : [0.12, 0.36, 0.62, 0.84]
+          frameCount <= 2
+            ? [0.24, 0.72]
+            : frameCount === 3
+              ? [0.14, 0.48, 0.8]
+              : [0.12, 0.36, 0.62, 0.84]
         const framesBase64 = []
         for (const frac of fractions) {
           const t = Math.max(0.1, Math.min(effectiveDur - 0.1, effectiveDur * frac))
@@ -379,7 +383,7 @@ async function discoverAvailableGeminiModels(apiKey) {
   }
 }
 
-async function callGeminiJson(parts, apiKeyOverride = null) {
+async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
   const apiKey = (apiKeyOverride || getStoredGeminiApiKey()).trim()
   if (!apiKey) {
     throw new Error('Primero guarda tu API Key gratuita de Google AI Studio (Gemini).')
@@ -388,71 +392,84 @@ async function callGeminiJson(parts, apiKeyOverride = null) {
   const candidateModels = (await discoverAvailableGeminiModels(apiKey)).slice(0, 6)
   let lastError = null
 
-  for (const model of candidateModels) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-        },
-      }),
-    })
+  // Allow 1 automatic backoff round if every candidate hits 429 RPM limit during huge batches
+  for (let round = 0; round < 2; round += 1) {
+    let sawRateLimit = false
+    for (const model of candidateModels) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 65536,
+            responseMimeType: 'application/json',
+          },
+        }),
+      })
 
-    if (!res.ok) {
-      let msg = `Error de Gemini API (${res.status})`
-      let apiMsg = ''
-      try {
-        const errJson = await res.json()
-        apiMsg = errJson?.error?.message || ''
-      } catch {
-        // ignore JSON error
+      if (!res.ok) {
+        let msg = `Error de Gemini API (${res.status})`
+        let apiMsg = ''
+        try {
+          const errJson = await res.json()
+          apiMsg = errJson?.error?.message || ''
+        } catch {
+          // ignore JSON error
+        }
+        if (res.status === 400 && /API key/i.test(apiMsg)) {
+          throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
+        }
+        if (res.status === 403) {
+          throw new Error('Acceso denegado a Gemini API. Verifica que tu API Key esté activa.')
+        }
+        if (res.status === 429) {
+          sawRateLimit = true
+          lastError = new Error(
+            'Límite temporal de peticiones de Gemini alcanzado. Espera 30 segundos y reintenta.'
+          )
+          // Try next available model (e.g. flash-lite) before waiting!
+          continue
+        }
+        if (apiMsg) msg = apiMsg
+        lastError = new Error(msg)
+
+        // Try next discovered model when a model is deprecated, not found, or temporarily overloaded
+        if (
+          res.status === 404 ||
+          res.status === 503 ||
+          /no longer available|not found|not supported|deprecated/i.test(apiMsg)
+        ) {
+          continue
+        }
+        throw lastError
       }
-      if (res.status === 400 && /API key/i.test(apiMsg)) {
-        throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
-      }
-      if (res.status === 403) {
-        throw new Error('Acceso denegado a Gemini API. Verifica que tu API Key esté activa.')
-      }
-      if (res.status === 429) {
-        lastError = new Error(
-          'Límite temporal de peticiones de Gemini alcanzado. Espera 30 segundos y reintenta.'
-        )
-        // Try next available model (e.g. flash-lite) before failing on quota!
+
+      const data = await res.json()
+      const rawText = data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('')
+        .trim()
+      if (!rawText) {
+        lastError = new Error('Gemini devolvió una respuesta vacía. Intenta de nuevo.')
         continue
       }
-      if (apiMsg) msg = apiMsg
-      lastError = new Error(msg)
-
-      // Try next discovered model when a model is deprecated, not found, or temporarily overloaded
-      if (
-        res.status === 404 ||
-        res.status === 503 ||
-        /no longer available|not found|not supported|deprecated/i.test(apiMsg)
-      ) {
-        continue
+      if (cachedDiscovery.apiKey === apiKey) {
+        cachedDiscovery.workingModel = model
       }
-      throw lastError
+      return parseJsonResponseText(rawText)
     }
 
-    const data = await res.json()
-    const rawText = data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
-      .join('')
-      .trim()
-    if (!rawText) {
-      lastError = new Error('Gemini devolvió una respuesta vacía. Intenta de nuevo.')
+    if (sawRateLimit && round === 0) {
+      onStatus?.('Pausa breve de 10 s por límite por minuto de Gemini (lote grande)…')
+      await new Promise((r) => setTimeout(r, 10000))
       continue
     }
-    if (cachedDiscovery.apiKey === apiKey) {
-      cachedDiscovery.workingModel = model
-    }
-    return parseJsonResponseText(rawText)
+    break
   }
 
   throw lastError || new Error('No se pudo conectar con los modelos de Gemini.')
@@ -541,12 +558,16 @@ export async function matchVideosWithMetadataPacks(videoItems, textPacks, onProg
   const finalMatches = new Map()
 
   for (let start = 0; start < videoItems.length; start += chunkSize) {
+    if (start > 0) {
+      // Gentle pause between chunks so large 20-50+ video batches stay well under RPM limits
+      await new Promise((r) => setTimeout(r, 1200))
+    }
     const chunk = videoItems.slice(start, start + chunkSize)
     const availablePacks = textPacks.filter((p) => !usedPackIndices.has(p.pack_index))
 
     onProgress?.(
       videoItems.length > chunkSize
-        ? `Emparejando lote ${Math.floor(start / chunkSize) + 1} de ${Math.ceil(
+        ? `Emparejando bloque ${Math.floor(start / chunkSize) + 1} de ${Math.ceil(
             videoItems.length / chunkSize
           )} con Gemini IA (voz + imágenes)…`
         : 'Analizando voz e imágenes de tus videos con Gemini IA…'
@@ -568,7 +589,7 @@ export async function matchVideosWithMetadataPacks(videoItems, textPacks, onProg
       {
         text: `Eres un experto en emparejar videos verticales con sus textos de publicación (Título, Descripción y Mensaje fijado).
 A continuación recibirás ${chunk.length} videos (identificados como VIDEO_0, VIDEO_1, ...). De cada video te entrego:
-- 3 o 4 capturas de pantalla (diapositivas, fotos, texto en pantalla).
+- 2 a 4 capturas de pantalla (diapositivas, fotos, texto en pantalla).
 - Un clip de audio con la voz narrada del video (cuando está disponible).
 
 IMPORTANTE: Algunos videos se identifican principalmente por lo que DICE LA VOZ en el audio, y otros por las FOTOS o TEXTO EN PANTALLA. Analiza AMBOS (audio + imágenes) con mucha atención.
@@ -620,7 +641,7 @@ Devuelve EXCLUSIVAMENTE este JSON:
       }
     }
 
-    const resp = await callGeminiJson(parts)
+    const resp = await callGeminiJson(parts, null, { onStatus: onProgress })
     const rawMatches = Array.isArray(resp?.matches) ? resp.matches : []
 
     // Sort by confidence descending so if Gemini accidentally picks the same pack twice,

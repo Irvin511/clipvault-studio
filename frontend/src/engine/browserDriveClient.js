@@ -543,11 +543,22 @@ export async function listBrowserDriveProjects() {
   if (!isBrowserDriveConnected()) return []
   const rootId = await ensureRootFolder()
   const q = encodeURIComponent(`'${rootId}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`)
-  const foldersResp = await driveFetchJson(
-    `/drive/v3/files?q=${q}&pageSize=100&orderBy=createdTime%20desc&fields=files(id,name,createdTime,modifiedTime,webViewLink)`
-  )
 
-  const folders = foldersResp.files || []
+  const folders = []
+  let folderPageToken = null
+  let folderPages = 0
+  do {
+    const ptParam = folderPageToken ? `&pageToken=${encodeURIComponent(folderPageToken)}` : ''
+    const foldersResp = await driveFetchJson(
+      `/drive/v3/files?q=${q}&pageSize=1000${ptParam}&orderBy=createdTime%20desc&fields=nextPageToken,files(id,name,createdTime,modifiedTime,webViewLink)`
+    )
+    if (foldersResp.files?.length) {
+      folders.push(...foldersResp.files)
+    }
+    folderPageToken = foldersResp.nextPageToken || null
+    folderPages += 1
+  } while (folderPageToken && folderPages < 5)
+
   if (folders.length === 0) {
     writeDriveProjectsCache({})
     return []

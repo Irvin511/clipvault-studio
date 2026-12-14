@@ -483,6 +483,18 @@ async function getLoadedFfmpeg() {
   return ffmpegLoadPromise
 }
 
+export function resetFfmpegInstance() {
+  if (ffmpegInstance) {
+    try {
+      ffmpegInstance.terminate()
+    } catch {
+      // ignore terminate errors
+    }
+  }
+  ffmpegInstance = null
+  ffmpegLoadPromise = null
+}
+
 export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
   const rec = activeVideos.get(videoId)
   if (!rec) {
