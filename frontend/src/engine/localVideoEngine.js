@@ -56,7 +56,18 @@ function seekVideo(video, timeSeconds) {
   })
 }
 
-function loadVideoElement(url) {
+function disposeVideoElement(video) {
+  if (!video) return
+  try {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function loadVideoElementOnce(url, label = '') {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     video.muted = true
@@ -64,22 +75,57 @@ function loadVideoElement(url) {
     video.preload = 'auto'
     video.src = url
 
+    const timer = setTimeout(() => {
+      cleanup()
+      disposeVideoElement(video)
+      reject(
+        new Error(
+          label
+            ? `Tiempo agotado al leer "${label}" en el navegador.`
+            : 'Tiempo agotado al leer el video en el navegador.'
+        )
+      )
+    }, 15000)
+
     const onLoaded = () => {
       cleanup()
       resolve(video)
     }
     const onError = () => {
+      const code = video.error?.code
       cleanup()
-      reject(new Error('No se pudo leer el video en el navegador. Verifica que sea .mp4 o .mov válido.'))
+      disposeVideoElement(video)
+      reject(
+        new Error(
+          label
+            ? `No se pudo leer "${label}" en el navegador (código ${code || '?'}). Verifica que sea .mp4 o .mov válido.`
+            : 'No se pudo leer el video en el navegador. Verifica que sea .mp4 o .mov válido.'
+        )
+      )
     }
     const cleanup = () => {
+      clearTimeout(timer)
       video.removeEventListener('loadeddata', onLoaded)
+      video.removeEventListener('canplay', onLoaded)
       video.removeEventListener('error', onError)
     }
     video.addEventListener('loadeddata', onLoaded, { once: true })
+    video.addEventListener('canplay', onLoaded, { once: true })
     video.addEventListener('error', onError, { once: true })
     video.load()
   })
+}
+
+async function loadVideoElement(url, label = '') {
+  try {
+    return await loadVideoElementOnce(url, label)
+  } catch (err) {
+    // Retry once after brief pause in case the browser is still releasing a hardware decoder slot
+    await new Promise((r) => setTimeout(r, 220))
+    return loadVideoElementOnce(url, label).catch(() => {
+      throw err
+    })
+  }
 }
 
 async function captureThumbnailDataUrl(video) {
@@ -145,12 +191,26 @@ function mean(values) {
 export async function registerLocalVideoBlob(blob, originalFilename) {
   const videoId = makeId('vid')
   const url = URL.createObjectURL(blob)
-  const video = await loadVideoElement(url)
-  const duration = Number((video.duration || 0).toFixed(4))
-  const width = video.videoWidth || 0
-  const height = video.videoHeight || 0
+  let video = null
+  let duration = 0
+  let width = 0
+  let height = 0
+  let thumbnailUrl = null
+
+  try {
+    video = await loadVideoElement(url, originalFilename || '')
+    duration = Number((video.duration || 0).toFixed(4))
+    width = video.videoWidth || 0
+    height = video.videoHeight || 0
+    thumbnailUrl = await captureThumbnailDataUrl(video)
+  } catch (err) {
+    URL.revokeObjectURL(url)
+    throw err
+  } finally {
+    disposeVideoElement(video)
+  }
+
   const bitrateKbps = duration > 0 ? Number(((blob.size * 8) / duration / 1000).toFixed(1)) : null
-  const thumbnailUrl = await captureThumbnailDataUrl(video)
 
   const videoInfo = {
     duration,
@@ -206,7 +266,6 @@ export async function analyzeOutroInBrowser(videoId) {
     throw new Error('Video no encontrado en memoria. Vuelve a seleccionarlo.')
   }
 
-  const video = await loadVideoElement(rec.url)
   const info = rec.videoInfo
   const duration = info.duration
   const scanWindow = Math.min(10.0, duration)
@@ -223,14 +282,16 @@ export async function analyzeOutroInBrowser(videoId) {
   canvas.height = ch
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
-  // Stage 1: Coarse scan (~5 fps) across last 10 seconds
-  const coarseSamples = []
-  for (let t = scanStart; t <= duration - 0.03; t += step) {
-    await seekVideo(video, t)
-    ctx.drawImage(video, 0, 0, cw, ch)
-    const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
-    coarseSamples.push({ timestamp: Number(t.toFixed(3)), whiteRatio, entropy })
-  }
+  const video = await loadVideoElement(rec.url, rec.originalFilename)
+  try {
+    // Stage 1: Coarse scan (~5 fps) across last 10 seconds
+    const coarseSamples = []
+    for (let t = scanStart; t <= duration - 0.03; t += step) {
+      await seekVideo(video, t)
+      ctx.drawImage(video, 0, 0, cw, ch)
+      const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
+      coarseSamples.push({ timestamp: Number(t.toFixed(3)), whiteRatio, entropy })
+    }
 
   if (coarseSamples.length < 4) {
     return {
@@ -398,6 +459,9 @@ export async function analyzeOutroInBrowser(videoId) {
       : 'No se detectó una cortinilla blanca con confianza suficiente. Puedes elegir el punto de corte manualmente.',
     video_info: info,
   }
+  } finally {
+    disposeVideoElement(video)
+  }
 }
 
 async function getLoadedFfmpeg() {
@@ -546,8 +610,9 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
       if (candidate && candidate.length > 1000) {
         const probeBlob = new Blob([candidate.buffer], { type: 'video/mp4' })
         const probeUrl = URL.createObjectURL(probeBlob)
+        let probeVid = null
         try {
-          const probeVid = await loadVideoElement(probeUrl)
+          probeVid = await loadVideoElement(probeUrl, rec.originalFilename)
           const dur = probeVid.duration || 0
           // Never allow stream copy in auto mode to overshoot past cutTime into white outro frames
           if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.15)) {
@@ -555,6 +620,7 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
             encodingMode = 'stream_copy'
           }
         } finally {
+          disposeVideoElement(probeVid)
           URL.revokeObjectURL(probeUrl)
         }
       }

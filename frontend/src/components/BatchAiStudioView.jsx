@@ -193,9 +193,10 @@ export function BatchAiStudioView({
           : Number(Math.max(0.5, origDur).toFixed(2))
 
         const rec = getActiveVideoRecord(uploaded.video_id)
+        const videoObjectUrl = rec?.url || uploaded.stream_url
         const evidence = await extractVideoMultimodalEvidence(
           rec?.blob || file,
-          rec?.objectUrl || uploaded.stream_url,
+          videoObjectUrl,
           cutTime,
           origDur,
           { maxAudioSeconds: maxAudioSec, frameCount }
@@ -205,7 +206,7 @@ export function BatchAiStudioView({
           video_index: i,
           video_id: uploaded.video_id,
           filename: file.name,
-          stream_url: rec?.objectUrl || uploaded.stream_url,
+          stream_url: videoObjectUrl,
           thumbnail_url: uploaded.thumbnail_url,
           analysis,
           origDuration: origDur,

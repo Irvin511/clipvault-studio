@@ -155,7 +155,18 @@ function seekVideoElement(video, timeSeconds) {
   })
 }
 
-function loadOffscreenVideo(url) {
+function disposeOffscreenVideo(video) {
+  if (!video) return
+  try {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  } catch {
+    // ignore
+  }
+}
+
+function loadOffscreenVideoOnce(url) {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     video.muted = true
@@ -165,25 +176,40 @@ function loadOffscreenVideo(url) {
 
     const timer = setTimeout(() => {
       cleanup()
+      disposeOffscreenVideo(video)
       reject(new Error('Tiempo agotado al leer el video.'))
-    }, 10000)
+    }, 15000)
     const onLoaded = () => {
       cleanup()
       resolve(video)
     }
     const onError = () => {
       cleanup()
+      disposeOffscreenVideo(video)
       reject(new Error('No se pudo abrir el video para extraer capturas.'))
     }
     const cleanup = () => {
       clearTimeout(timer)
       video.removeEventListener('loadeddata', onLoaded)
+      video.removeEventListener('canplay', onLoaded)
       video.removeEventListener('error', onError)
     }
     video.addEventListener('loadeddata', onLoaded, { once: true })
+    video.addEventListener('canplay', onLoaded, { once: true })
     video.addEventListener('error', onError, { once: true })
     video.load()
   })
+}
+
+async function loadOffscreenVideo(url) {
+  try {
+    return await loadOffscreenVideoOnce(url)
+  } catch (err) {
+    await new Promise((r) => setTimeout(r, 220))
+    return loadOffscreenVideoOnce(url).catch(() => {
+      throw err
+    })
+  }
 }
 
 function drawVideoToJpegDataUrl(video, maxHeight = 360, quality = 0.65) {
@@ -212,8 +238,7 @@ export async function capturePreviewFrameAtTime(objectUrl, timeSeconds) {
     await seekVideoElement(video, target)
     return drawVideoToJpegDataUrl(video, 320, 0.72)
   } finally {
-    video.pause()
-    video.src = ''
+    disposeOffscreenVideo(video)
   }
 }
 
@@ -246,8 +271,7 @@ export async function extractVideoMultimodalEvidence(blob, objectUrl, cutTime, d
         const cutFrameDataUrl = drawVideoToJpegDataUrl(video, 320, 0.72)
         return { framesBase64, cutFrameDataUrl }
       } finally {
-        video.pause()
-        video.src = ''
+        disposeOffscreenVideo(video)
       }
     })(),
   ])
