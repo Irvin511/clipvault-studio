@@ -29,6 +29,7 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
   const [clientIdInput, setClientIdInput] = useState(driveStatus?.client_id || '')
   const [geminiKeyInput, setGeminiKeyInput] = useState(() => getStoredGeminiApiKey())
   const [geminiKeySaved, setGeminiKeySaved] = useState(() => Boolean(getStoredGeminiApiKey()))
+  const [geminiKeyError, setGeminiKeyError] = useState('')
   const [savingGeminiKey, setSavingGeminiKey] = useState(false)
   const [savingFolder, setSavingFolder] = useState(false)
   const [savingClientId, setSavingClientId] = useState(false)
@@ -320,7 +321,9 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
         <form
           onSubmit={async (e) => {
             e.preventDefault()
-            const clean = geminiKeyInput.trim()
+            setGeminiKeyError('')
+            const clean = geminiKeyInput.replace(/\s+/g, '')
+            setGeminiKeyInput(clean)
             if (!clean) {
               setStoredGeminiApiKey('')
               setGeminiKeySaved(false)
@@ -332,32 +335,64 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
               await verifyGeminiApiKey(clean)
               setStoredGeminiApiKey(clean)
               setGeminiKeySaved(true)
+              setGeminiKeyError('')
               onNotify?.('Gemini API Key verificada y guardada ✓', 'success')
             } catch (err) {
-              onNotify?.(err.message || 'No se pudo verificar la API Key.', 'error')
+              const msg = err?.message || 'No se pudo verificar la API Key.'
+              setGeminiKeyError(msg)
+              onNotify?.(msg, 'error')
             } finally {
               setSavingGeminiKey(false)
             }
           }}
-          className="flex flex-col gap-2.5 sm:flex-row"
+          className="space-y-2.5"
         >
-          <input
-            type="password"
-            value={geminiKeyInput}
-            onChange={(e) => setGeminiKeyInput(e.target.value)}
-            placeholder="AIzaSy..."
-            autoComplete="off"
-            aria-label="Gemini API Key"
-            className="font-mono-code min-h-[48px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3.5 text-xs text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={savingGeminiKey}
-            className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] transition hover:bg-emerald-400 disabled:opacity-50"
-          >
-            {savingGeminiKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-            {savingGeminiKey ? 'Verificando…' : 'Guardar API Key'}
-          </button>
+          <div className="flex flex-col gap-2.5 sm:flex-row">
+            <input
+              type="text"
+              value={geminiKeyInput}
+              onChange={(e) => {
+                setGeminiKeyInput(e.target.value)
+                if (geminiKeyError) setGeminiKeyError('')
+              }}
+              placeholder="AIzaSy..."
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              aria-label="Gemini API Key"
+              className="font-mono-code min-h-[48px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3.5 text-xs text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={savingGeminiKey}
+              className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] transition hover:bg-emerald-400 disabled:opacity-50"
+            >
+              {savingGeminiKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+              {savingGeminiKey ? 'Verificando…' : 'Guardar API Key'}
+            </button>
+          </div>
+
+          {geminiKeyError && (
+            <div className="space-y-2 rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
+              <p className="leading-relaxed">{geminiKeyError}</p>
+              {geminiKeyInput.replace(/\s+/g, '').startsWith('AIza') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = geminiKeyInput.replace(/\s+/g, '')
+                    setStoredGeminiApiKey(clean)
+                    setGeminiKeySaved(true)
+                    setGeminiKeyError('')
+                    onNotify?.('API Key guardada localmente ✓', 'info')
+                  }}
+                  className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
+                >
+                  Guardar de todos modos sin verificar
+                </button>
+              )}
+            </div>
+          )}
         </form>
       </section>
 
@@ -440,6 +475,35 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
           {driveStatus?.ffmpeg_version || 'Instala FFmpeg en el servidor backend para recortar videos.'}
         </p>
       </section>
+
+      {/* PWA Version & 1-Tap Cache Refresh for Mobile */}
+      <div className="flex items-center justify-between gap-2 px-1 pt-1 text-[11px] text-zinc-500">
+        <span className="font-mono-code">ClipVault Studio · v12</span>
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              if ('caches' in window) {
+                const keys = await caches.keys()
+                await Promise.all(
+                  keys.filter((k) => !k.includes('ffmpeg')).map((k) => caches.delete(k))
+                )
+              }
+              if ('serviceWorker' in navigator) {
+                const regs = await navigator.serviceWorker.getRegistrations()
+                await Promise.all(regs.map((r) => r.update()))
+              }
+            } catch {
+              // ignore
+            }
+            window.location.reload()
+          }}
+          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#16161A] px-3 text-[11px] font-medium text-zinc-300 hover:bg-[#1F1F26]"
+        >
+          <RefreshCw className="h-3 w-3" />
+          Actualizar app
+        </button>
+      </div>
     </div>
   )
 }

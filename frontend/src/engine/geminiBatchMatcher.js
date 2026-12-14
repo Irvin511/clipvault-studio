@@ -11,14 +11,14 @@ let cachedDiscovery = { apiKey: null, models: null, workingModel: null }
 
 export function getStoredGeminiApiKey() {
   try {
-    return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim()
+    return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').replace(/\s+/g, '')
   } catch {
     return ''
   }
 }
 
 export function setStoredGeminiApiKey(apiKey) {
-  const clean = (apiKey || '').trim()
+  const clean = String(apiKey || '').replace(/\s+/g, '')
   cachedDiscovery = { apiKey: null, models: null, workingModel: null }
   try {
     if (clean) {
@@ -34,6 +34,25 @@ export function setStoredGeminiApiKey(apiKey) {
 
 export function hasGeminiApiKey() {
   return Boolean(getStoredGeminiApiKey())
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        'Tiempo agotado al conectar con Google Gemini. Revisa tu conexión a internet o desactiva VPN/bloqueadores.'
+      )
+    }
+    throw new Error(
+      'No se pudo conectar con Google Gemini desde este dispositivo. Verifica tu conexión a internet.'
+    )
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function arrayBufferToBase64(buffer) {
@@ -343,8 +362,10 @@ async function discoverAvailableGeminiModels(apiKey) {
   }
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
+      {},
+      15000
     )
     if (!res.ok) {
       let apiMsg = ''
@@ -376,7 +397,7 @@ async function discoverAvailableGeminiModels(apiKey) {
     cachedDiscovery = { apiKey, models: merged, workingModel: null }
     return merged
   } catch (err) {
-    if (err instanceof Error && /API Key|Acceso denegado/.test(err.message)) {
+    if (err instanceof Error && /API Key|Acceso denegado|Tiempo agotado|conectar con Google Gemini/.test(err.message)) {
       throw err
     }
     return FALLBACK_GEMINI_MODELS
@@ -384,7 +405,7 @@ async function discoverAvailableGeminiModels(apiKey) {
 }
 
 async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
-  const apiKey = (apiKeyOverride || getStoredGeminiApiKey()).trim()
+  const apiKey = String(apiKeyOverride || getStoredGeminiApiKey()).replace(/\s+/g, '')
   if (!apiKey) {
     throw new Error('Primero guarda tu API Key gratuita de Google AI Studio (Gemini).')
   }
@@ -399,18 +420,22 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         model
       )}:generateContent?key=${encodeURIComponent(apiKey)}`
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 65536,
-            responseMimeType: 'application/json',
-          },
-        }),
-      })
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts }],
+            generationConfig: {
+              temperature: 0.1,
+              maxOutputTokens: 65536,
+              responseMimeType: 'application/json',
+            },
+          }),
+        },
+        75000
+      )
 
       if (!res.ok) {
         let msg = `Error de Gemini API (${res.status})`
@@ -475,12 +500,68 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus } = {}) {
   throw lastError || new Error('No se pudo conectar con los modelos de Gemini.')
 }
 
+/**
+ * Verifies a Gemini API key in a single fast (~250ms) request to /v1beta/models
+ * without spending generateContent quota or risking 429 stalls on mobile.
+ */
 export async function verifyGeminiApiKey(apiKey) {
-  const data = await callGeminiJson(
-    [{ text: 'Responde únicamente con JSON: {"ok": true}' }],
-    apiKey
+  const clean = String(apiKey || '').replace(/\s+/g, '')
+  if (!clean) {
+    throw new Error('Pega tu Gemini API Key primero.')
+  }
+  if (!clean.startsWith('AIza') || clean.length < 24) {
+    throw new Error(
+      'Eso no parece una API Key de Google Gemini (debe empezar con "AIza..." y tener ~39 caracteres). Revisa que no hayas pegado el OAuth Client ID por error.'
+    )
+  }
+
+  const res = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models?pageSize=50&key=${encodeURIComponent(clean)}`,
+    {},
+    15000
   )
-  return Boolean(data?.ok)
+
+  if (!res.ok) {
+    let apiMsg = ''
+    try {
+      const errJson = await res.json()
+      apiMsg = errJson?.error?.message || ''
+    } catch {
+      // ignore
+    }
+    if (res.status === 400 || res.status === 403) {
+      throw new Error(
+        apiMsg
+          ? `Google rechazó la API Key: ${apiMsg}`
+          : 'Tu Gemini API Key no es válida o fue revocada. Genera una nueva en aistudio.google.com/apikey.'
+      )
+    }
+    throw new Error(`Error al verificar con Google Gemini (HTTP ${res.status}).`)
+  }
+
+  const data = await res.json()
+  const ranked = (data.models || [])
+    .filter(
+      (m) =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent')
+    )
+    .map((m) => String(m.name || '').replace(/^models\//, ''))
+    .map((id) => ({ id, score: scoreGeminiModelId(id) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.id)
+
+  if (!ranked.length) {
+    throw new Error('La API Key respondió, pero no tiene modelos Gemini activos.')
+  }
+
+  cachedDiscovery = {
+    apiKey: clean,
+    models: [...new Set([...ranked, ...FALLBACK_GEMINI_MODELS])],
+    workingModel: ranked[0],
+  }
+  return true
 }
 
 function normalizeChannel(raw) {

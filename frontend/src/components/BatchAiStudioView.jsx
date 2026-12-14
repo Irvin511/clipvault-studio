@@ -123,11 +123,17 @@ export function BatchAiStudioView({
     }
   }, [])
 
+  const [keyError, setKeyError] = useState('')
+
   const handleSaveAndVerifyKey = async (e) => {
     e.preventDefault()
-    const clean = apiKeyInput.trim()
+    setKeyError('')
+    const clean = apiKeyInput.replace(/\s+/g, '')
+    setApiKeyInput(clean)
     if (!clean) {
-      onNotify?.('Pega tu Gemini API Key primero.', 'error')
+      const msg = 'Pega tu Gemini API Key primero.'
+      setKeyError(msg)
+      onNotify?.(msg, 'error')
       return
     }
     setTestingKey(true)
@@ -136,9 +142,12 @@ export function BatchAiStudioView({
       setStoredGeminiApiKey(clean)
       setHasSavedKey(true)
       setEditingKey(false)
+      setKeyError('')
       onNotify?.('Gemini API Key verificada y guardada ✓', 'success')
     } catch (err) {
-      onNotify?.(err.message || 'No se pudo verificar la API Key.', 'error')
+      const msg = err?.message || 'No se pudo verificar la API Key.'
+      setKeyError(msg)
+      onNotify?.(msg, 'error')
     } finally {
       setTestingKey(false)
     }
@@ -656,23 +665,53 @@ export function BatchAiStudioView({
               <li>3. Pégala aquí abajo — se guarda solo en tu dispositivo.</li>
             </ol>
 
-            <form onSubmit={handleSaveAndVerifyKey} className="flex flex-col gap-2 sm:flex-row">
-              <input
-                type="password"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="AIzaSy..."
-                autoComplete="off"
-                className="font-mono-code min-h-[46px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3 text-xs text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={testingKey}
-                className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] hover:bg-emerald-400 disabled:opacity-60"
-              >
-                {testingKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-                {testingKey ? 'Verificando…' : 'Guardar API Key'}
-              </button>
+            <form onSubmit={handleSaveAndVerifyKey} className="space-y-2.5">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={apiKeyInput}
+                  onChange={(e) => {
+                    setApiKeyInput(e.target.value)
+                    if (keyError) setKeyError('')
+                  }}
+                  placeholder="AIzaSy..."
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="font-mono-code min-h-[46px] flex-1 rounded-xl border border-white/10 bg-[#0F0F13] px-3 text-xs text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={testingKey}
+                  className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-[#04140D] hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {testingKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                  {testingKey ? 'Verificando…' : 'Guardar API Key'}
+                </button>
+              </div>
+
+              {keyError && (
+                <div className="space-y-2 rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
+                  <p className="leading-relaxed">{keyError}</p>
+                  {apiKeyInput.replace(/\s+/g, '').startsWith('AIza') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = apiKeyInput.replace(/\s+/g, '')
+                        setStoredGeminiApiKey(clean)
+                        setHasSavedKey(true)
+                        setEditingKey(false)
+                        setKeyError('')
+                        onNotify?.('API Key guardada localmente ✓', 'info')
+                      }}
+                      className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
+                    >
+                      Guardar de todos modos sin verificar
+                    </button>
+                  )}
+                </div>
+              )}
             </form>
           </section>
         )}
