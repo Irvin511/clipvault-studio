@@ -674,7 +674,7 @@ export function BatchAiStudioView({
                     setApiKeyInput(e.target.value)
                     if (keyError) setKeyError('')
                   }}
-                  placeholder="AIzaSy..."
+                  placeholder="AQ.... o AIzaSy..."
                   autoComplete="off"
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -694,22 +694,23 @@ export function BatchAiStudioView({
               {keyError && (
                 <div className="space-y-2 rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
                   <p className="leading-relaxed">{keyError}</p>
-                  {apiKeyInput.replace(/\s+/g, '').startsWith('AIza') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const clean = apiKeyInput.replace(/\s+/g, '')
-                        setStoredGeminiApiKey(clean)
-                        setHasSavedKey(true)
-                        setEditingKey(false)
-                        setKeyError('')
-                        onNotify?.('API Key guardada localmente ✓', 'info')
-                      }}
-                      className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
-                    >
-                      Guardar de todos modos sin verificar
-                    </button>
-                  )}
+                  {apiKeyInput.replace(/\s+/g, '').length >= 16 &&
+                    !apiKeyInput.includes('.apps.googleusercontent.com') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = apiKeyInput.replace(/\s+/g, '')
+                          setStoredGeminiApiKey(clean)
+                          setHasSavedKey(true)
+                          setEditingKey(false)
+                          setKeyError('')
+                          onNotify?.('API Key guardada localmente ✓', 'info')
+                        }}
+                        className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
+                      >
+                        Guardar de todos modos sin verificar
+                      </button>
+                    )}
                 </div>
               )}
             </form>

@@ -534,16 +534,21 @@ export async function verifyGeminiApiKey(apiKey) {
   if (!clean) {
     throw new Error('Pega tu Gemini API Key primero.')
   }
-  if (!clean.startsWith('AIza') || clean.length < 24) {
+  if (clean.includes('.apps.googleusercontent.com')) {
     throw new Error(
-      'Eso no parece una API Key de Google Gemini (debe empezar con "AIza..." y tener ~39 caracteres). Revisa que no hayas pegado el OAuth Client ID por error.'
+      'Pegaste el OAuth Client ID de Google Drive. Aquí va tu API Key de Google AI Studio (empieza con "AQ." o "AIza...").'
+    )
+  }
+  if (clean.length < 16) {
+    throw new Error(
+      'La API Key parece incompleta (es demasiado corta). Cópiala completa desde aistudio.google.com/apikey.'
     )
   }
 
   const res = await fetchWithTimeout(
     `https://generativelanguage.googleapis.com/v1beta/models?pageSize=50&key=${encodeURIComponent(clean)}`,
     {},
-    15000
+    25000
   )
 
   if (!res.ok) {

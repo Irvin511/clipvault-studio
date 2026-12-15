@@ -355,7 +355,7 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
                 setGeminiKeyInput(e.target.value)
                 if (geminiKeyError) setGeminiKeyError('')
               }}
-              placeholder="AIzaSy..."
+              placeholder="AQ.... o AIzaSy..."
               autoComplete="off"
               autoCapitalize="none"
               autoCorrect="off"
@@ -376,21 +376,22 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
           {geminiKeyError && (
             <div className="space-y-2 rounded-xl border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
               <p className="leading-relaxed">{geminiKeyError}</p>
-              {geminiKeyInput.replace(/\s+/g, '').startsWith('AIza') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const clean = geminiKeyInput.replace(/\s+/g, '')
-                    setStoredGeminiApiKey(clean)
-                    setGeminiKeySaved(true)
-                    setGeminiKeyError('')
-                    onNotify?.('API Key guardada localmente ✓', 'info')
-                  }}
-                  className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
-                >
-                  Guardar de todos modos sin verificar
-                </button>
-              )}
+              {geminiKeyInput.replace(/\s+/g, '').length >= 16 &&
+                !geminiKeyInput.includes('.apps.googleusercontent.com') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = geminiKeyInput.replace(/\s+/g, '')
+                      setStoredGeminiApiKey(clean)
+                      setGeminiKeySaved(true)
+                      setGeminiKeyError('')
+                      onNotify?.('API Key guardada localmente ✓', 'info')
+                    }}
+                    className="inline-flex min-h-[38px] items-center rounded-lg border border-white/15 bg-white/10 px-3 text-[11px] font-semibold text-white hover:bg-white/20"
+                  >
+                    Guardar de todos modos sin verificar
+                  </button>
+                )}
             </div>
           )}
         </form>
@@ -478,7 +479,7 @@ export function DriveSettingsSheet({ driveStatus, onRefreshStatus, onNotify }) {
 
       {/* PWA Version & 1-Tap Cache Refresh for Mobile */}
       <div className="flex items-center justify-between gap-2 px-1 pt-1 text-[11px] text-zinc-500">
-        <span className="font-mono-code">ClipVault Studio · v13</span>
+        <span className="font-mono-code">ClipVault Studio · v14</span>
         <button
           type="button"
           onClick={async () => {
