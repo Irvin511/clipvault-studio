@@ -24,6 +24,7 @@ import {
 import { api } from '../api/client'
 import {
   capturePreviewFrameAtTime,
+  extractSingleVideoAudioBase64,
   extractVideoMultimodalEvidence,
   generateMetadataForSingleVideo,
   getStoredGeminiApiKey,
@@ -78,6 +79,7 @@ export function BatchAiStudioView({
   const [selectedFiles, setSelectedFiles] = useState([])
   const [rawBulkText, setRawBulkText] = useState('')
   const [defaultStatus, setDefaultStatus] = useState('Listo para publicar')
+  const [includeVoiceUpfront, setIncludeVoiceUpfront] = useState(false)
 
   const [progressPercent, setProgressPercent] = useState(0)
   const [progressTitle, setProgressTitle] = useState('')
@@ -195,17 +197,21 @@ export function BatchAiStudioView({
 
     setStage('processing')
     setProgressPercent(4)
-    setProgressTitle('1/3 · Escaneando videos (cortinilla + capturas + audio)')
+    setProgressTitle(
+      includeVoiceUpfront
+        ? '1/3 · Escaneando videos (cortinilla + capturas + voz)'
+        : '1/3 · Escaneando videos en modo rápido (cortinilla + capturas)'
+    )
     setProgressDetail(`Preparando ${selectedFiles.length} videos…`)
 
     const prepared = []
     const createdIds = []
     const totalCount = selectedFiles.length
-    const maxAudioSec = totalCount > 12 ? 7 : 9
-    const frameCount = totalCount > 12 ? 2 : 3
+    const maxAudioSec = totalCount > 12 ? 7 : 8
+    const frameCount = totalCount > 10 || !includeVoiceUpfront ? 2 : 3
 
     try {
-      // Step 1: Register each video, detect white outro, and extract multimodal evidence (frames + voice clip)
+      // Step 1: Register each video, fast backward outro detection, and compact visual frames
       for (let i = 0; i < selectedFiles.length; i += 1) {
         const file = selectedFiles[i]
         const pct = Math.round(5 + ((i + 0.3) / selectedFiles.length) * 52)
@@ -230,7 +236,7 @@ export function BatchAiStudioView({
           videoObjectUrl,
           cutTime,
           origDur,
-          { maxAudioSeconds: maxAudioSec, frameCount }
+          { includeAudio: includeVoiceUpfront, maxAudioSeconds: maxAudioSec, frameCount }
         )
 
         prepared.push({
@@ -258,16 +264,66 @@ export function BatchAiStudioView({
         parsedPacks = await parseBulkMetadataText(rawBulkText, prepared.length)
       }
 
-      // Step 3: Match videos (frames + voice audio) with the parsed text packs
+      // Step 3: Fast multimodal matching with Gemini
       setProgressPercent(78)
       setProgressTitle('3/3 · Identificando qué texto va con cada video')
-      setProgressDetail('Escuchando la voz y leyendo las imágenes de tus videos…')
+      setProgressDetail(
+        includeVoiceUpfront
+          ? 'Escuchando la voz y leyendo las imágenes de tus videos…'
+          : 'Emparejando por imágenes y títulos de archivo (modo rápido)…'
+      )
       const matches = await matchVideosWithMetadataPacks(prepared, parsedPacks, (msg) => {
         setProgressDetail(msg)
       })
 
-      const packByIndex = new Map(parsedPacks.map((p) => [p.pack_index, p]))
       const matchByVideo = new Map(matches.map((m) => [m.video_index, m]))
+
+      // Smart Automatic Voice Rescue: in fast mode, if 1-4 videos came back doubtful (<70%),
+      // listen to the voice ONLY of those doubtful videos against the unconfirmed packs!
+      if (!includeVoiceUpfront && parsedPacks.length > 0) {
+        const confidentPackIds = new Set()
+        const doubtfulItems = []
+        for (const item of prepared) {
+          const m = matchByVideo.get(item.video_index)
+          if (m?.pack_index != null && m.confidence >= 0.7) {
+            confidentPackIds.add(m.pack_index)
+          } else {
+            doubtfulItems.push(item)
+          }
+        }
+        const remainingPacks = parsedPacks.filter((p) => !confidentPackIds.has(p.pack_index))
+        if (doubtfulItems.length > 0 && doubtfulItems.length <= 4 && remainingPacks.length > 0) {
+          setProgressPercent(90)
+          setProgressDetail(
+            `Confirmando ${doubtfulItems.length} video(s) dudoso(s) escuchando su voz…`
+          )
+          try {
+            const voiceEnhanced = []
+            for (const dItem of doubtfulItems) {
+              const rec = getActiveVideoRecord(dItem.video_id)
+              const audioB64 = await extractSingleVideoAudioBase64(rec?.blob, 7)
+              voiceEnhanced.push({
+                ...dItem,
+                evidence: { ...dItem.evidence, audioBase64: audioB64 },
+              })
+            }
+            const rescueMatches = await matchVideosWithMetadataPacks(
+              voiceEnhanced,
+              remainingPacks,
+              (msg) => setProgressDetail(msg)
+            )
+            for (const rm of rescueMatches) {
+              if (rm.pack_index != null) {
+                matchByVideo.set(rm.video_index, rm)
+              }
+            }
+          } catch {
+            // Keep initial visual match results if optional voice rescue fails on slow network
+          }
+        }
+      }
+
+      const packByIndex = new Map(parsedPacks.map((p) => [p.pack_index, p]))
 
       // Release base64 frames + WAV buffers from RAM immediately after matching (huge RAM win on 20-50+ videos!)
       const combinedItems = prepared.map((item) => {
@@ -829,6 +885,43 @@ export function BatchAiStudioView({
             }
             className="w-full resize-y rounded-xl border border-white/10 bg-[#0F0F13] p-3 text-sm leading-relaxed text-[#F4F4F6] placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
           />
+        </section>
+
+        {/* AI Speed Mode Selector (Ultra-Fast default for Huawei tablet / mobile) */}
+        <section className="studio-card space-y-2.5 p-4">
+          <span className="block text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            Velocidad de análisis IA
+          </span>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setIncludeVoiceUpfront(false)}
+              className={`min-h-[54px] rounded-xl border p-3 text-left transition ${
+                !includeVoiceUpfront
+                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-100'
+                  : 'border-white/10 bg-[#0F0F13] text-zinc-300 hover:border-white/20'
+              }`}
+            >
+              <p className="text-xs font-bold">⚡ Modo Rápido (recomendado en tablet/cel)</p>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                Usa capturas + nombres (~3 s) y solo escucha la voz si algún video sale dudoso.
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIncludeVoiceUpfront(true)}
+              className={`min-h-[54px] rounded-xl border p-3 text-left transition ${
+                includeVoiceUpfront
+                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-100'
+                  : 'border-white/10 bg-[#0F0F13] text-zinc-300 hover:border-white/20'
+              }`}
+            >
+              <p className="text-xs font-bold">🎙️ Modo Profundo (+ voz de todos)</p>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                Escucha 8 s de audio en todos los videos desde el inicio (ideal si no tienen nombre).
+              </p>
+            </button>
+          </div>
         </section>
 
         {/* Default Status */}

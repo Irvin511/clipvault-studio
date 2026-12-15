@@ -262,16 +262,24 @@ export async function capturePreviewFrameAtTime(objectUrl, timeSeconds) {
 }
 
 /**
- * Extracts 4 visual keyframes (slides/photos/on-screen text), the exact final cut-frame preview,
- * AND a compact 8kHz mono WAV voice sample for Gemini multimodal matching.
+ * Extracts a single compact 8kHz mono WAV voice clip on demand (used for voice-rescue of doubtful videos).
+ */
+export async function extractSingleVideoAudioBase64(blob, maxSeconds = 8) {
+  return extractCompactAudioBase64(blob, maxSeconds)
+}
+
+/**
+ * Extracts visual keyframes (slides/photos/on-screen text), the exact final cut-frame preview,
+ * AND optionally a compact 8kHz mono WAV voice sample for Gemini multimodal matching.
  */
 export async function extractVideoMultimodalEvidence(blob, objectUrl, cutTime, duration, options = {}) {
-  const maxAudioSeconds = options.maxAudioSeconds ?? 14
-  const frameCount = options.frameCount ?? 4
+  const includeAudio = options.includeAudio ?? true
+  const maxAudioSeconds = options.maxAudioSeconds ?? 8
+  const frameCount = options.frameCount ?? 3
   const effectiveDur = Math.max(0.5, Math.min(cutTime || duration || 1, duration || 1))
 
   const [audioBase64, visual] = await Promise.all([
-    extractCompactAudioBase64(blob, maxAudioSeconds),
+    includeAudio ? extractCompactAudioBase64(blob, maxAudioSeconds) : Promise.resolve(null),
     (async () => {
       const video = await loadOffscreenVideo(objectUrl)
       try {
@@ -285,7 +293,7 @@ export async function extractVideoMultimodalEvidence(blob, objectUrl, cutTime, d
         for (const frac of fractions) {
           const t = Math.max(0.1, Math.min(effectiveDur - 0.1, effectiveDur * frac))
           await seekVideoElement(video, t)
-          const dataUrl = drawVideoToJpegDataUrl(video, 280, 0.56)
+          const dataUrl = drawVideoToJpegDataUrl(video, 260, 0.55)
           framesBase64.push(dataUrl.split(',')[1])
         }
         // Also capture the exact final frame just before cutTime to verify zero white flash

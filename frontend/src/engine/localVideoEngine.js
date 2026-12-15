@@ -271,10 +271,9 @@ export async function analyzeOutroInBrowser(videoId) {
   const scanWindow = Math.min(10.0, duration)
   const scanStart = Math.max(0, Number((duration - scanWindow).toFixed(3)))
   const coarseFps = 5.0
-  const step = 1 / coarseFps
   const ratioThreshold = 0.75
 
-  const scale = Math.min(1, 200 / Math.max(info.width || 360, info.height || 640))
+  const scale = Math.min(1, 140 / Math.max(info.width || 360, info.height || 640))
   const cw = Math.max(16, Math.round((info.width || 360) * scale))
   const ch = Math.max(16, Math.round((info.height || 640) * scale))
   const canvas = document.createElement('canvas')
@@ -283,182 +282,187 @@ export async function analyzeOutroInBrowser(videoId) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
   const video = await loadVideoElement(rec.url, rec.originalFilename)
+  let framesAnalyzed = 0
+
+  const sampleAt = async (t) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, duration - 0.02), t))
+    await seekVideo(video, clamped)
+    ctx.drawImage(video, 0, 0, cw, ch)
+    const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
+    framesAnalyzed += 1
+    return { timestamp: Number(clamped.toFixed(3)), whiteRatio, entropy }
+  }
+
   try {
-    // Stage 1: Coarse scan (~5 fps) across last 10 seconds
-    const coarseSamples = []
-    for (let t = scanStart; t <= duration - 0.03; t += step) {
-      await seekVideo(video, t)
-      ctx.drawImage(video, 0, 0, cw, ch)
-      const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
-      coarseSamples.push({ timestamp: Number(t.toFixed(3)), whiteRatio, entropy })
+    if (duration < 1.2) {
+      return {
+        video_id: videoId,
+        detected: false,
+        suggested_cut_time: duration,
+        confidence: 0,
+        outro_duration: 0,
+        preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
+        scan_window_start: scanStart,
+        scan_window_end: duration,
+        coarse_fps: coarseFps,
+        metrics: {
+          pre_white_ratio: 0,
+          outro_white_ratio: 0,
+          pre_entropy: 0,
+          outro_entropy: 0,
+          persistence_ratio: 0,
+          frames_analyzed: 0,
+        },
+        message: 'Video muy corto para detección automática. Elige el punto de corte manualmente.',
+        video_info: info,
+      }
     }
 
-  if (coarseSamples.length < 4) {
-    return {
-      video_id: videoId,
-      detected: false,
-      suggested_cut_time: duration,
-      confidence: 0,
-      outro_duration: 0,
-      preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
-      scan_window_start: scanStart,
-      scan_window_end: duration,
-      coarse_fps: coarseFps,
-      metrics: {
-        pre_white_ratio: 0,
-        outro_white_ratio: 0,
-        pre_entropy: 0,
-        outro_entropy: 0,
-        persistence_ratio: 0,
-        frames_analyzed: coarseSamples.length,
-      },
-      message: 'Video muy corto para detección automática. Elige el punto de corte manualmente.',
-      video_info: info,
+    // Fast Stage 1: Probe the very end first (2 seeks -> exits in ~0.15s if no white outro!)
+    const endProbeA = await sampleAt(Math.max(0, duration - 0.15))
+    const endProbeB = await sampleAt(Math.max(0, duration - 0.5))
+
+    const tailAnchor =
+      endProbeA.whiteRatio >= ratioThreshold
+        ? endProbeA
+        : endProbeB.whiteRatio >= ratioThreshold
+          ? endProbeB
+          : null
+
+    if (!tailAnchor) {
+      return {
+        video_id: videoId,
+        detected: false,
+        suggested_cut_time: duration,
+        confidence: 0,
+        outro_duration: 0,
+        preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
+        scan_window_start: scanStart,
+        scan_window_end: duration,
+        coarse_fps: coarseFps,
+        metrics: {
+          pre_white_ratio: Number(endProbeB.whiteRatio.toFixed(4)),
+          outro_white_ratio: Number(endProbeA.whiteRatio.toFixed(4)),
+          pre_entropy: Number(endProbeB.entropy.toFixed(4)),
+          outro_entropy: Number(endProbeA.entropy.toFixed(4)),
+          persistence_ratio: 0,
+          frames_analyzed: framesAnalyzed,
+        },
+        message:
+          'No se detectó una cortinilla blanca final de Gemini Notebook. Puedes definir el punto de corte manualmente.',
+        video_info: info,
+      }
     }
-  }
 
-  let tailEndIdx = coarseSamples.length - 1
-  if (
-    tailEndIdx >= 2 &&
-    coarseSamples[tailEndIdx].whiteRatio < ratioThreshold &&
-    coarseSamples[tailEndIdx - 1].whiteRatio >= ratioThreshold
-  ) {
-    tailEndIdx -= 1
-  }
-
-  let tailStartIdx = null
-  if (coarseSamples[tailEndIdx].whiteRatio >= ratioThreshold) {
-    let idx = tailEndIdx
+    // Stage 2: Jump backwards in 0.5s steps from the white tail (~6-8 seeks instead of 50!)
+    const tailSamples = [tailAnchor]
+    const preSamples = []
+    let earliestWhite = tailAnchor
+    let latestNonWhite = null
     let nonWhiteStreak = 0
-    let lastValid = tailEndIdx
-    while (idx >= 0) {
-      if (coarseSamples[idx].whiteRatio >= ratioThreshold - 0.03) {
-        lastValid = idx
+
+    for (let t = tailAnchor.timestamp - 0.5; t >= scanStart; t -= 0.5) {
+      const s = await sampleAt(t)
+      if (s.whiteRatio >= ratioThreshold - 0.03) {
+        tailSamples.push(s)
+        earliestWhite = s
         nonWhiteStreak = 0
       } else {
+        if (!latestNonWhite) latestNonWhite = s
+        preSamples.push(s)
         nonWhiteStreak += 1
         if (nonWhiteStreak >= 2) break
       }
-      idx -= 1
     }
-    tailStartIdx = lastValid
-  }
 
-  if (tailStartIdx === null) {
+    // Capture 2 baseline content samples right before the transition for solid contrast check
+    if (latestNonWhite) {
+      const baseT1 = Math.max(0, latestNonWhite.timestamp - 0.7)
+      const baseT2 = Math.max(0, latestNonWhite.timestamp - 1.5)
+      if (baseT1 < latestNonWhite.timestamp - 0.15) {
+        preSamples.push(await sampleAt(baseT1))
+      }
+      if (baseT2 < baseT1 - 0.15) {
+        preSamples.push(await sampleAt(baseT2))
+      }
+    }
+
+    const outroWhiteRatio = mean(tailSamples.map((s) => s.whiteRatio))
+    const outroEntropy = mean(tailSamples.map((s) => s.entropy))
+    const persistenceRatio = mean(tailSamples.map((s) => (s.whiteRatio >= ratioThreshold ? 1 : 0)))
+    const preWhiteRatio = preSamples.length ? median(preSamples.map((s) => s.whiteRatio)) : outroWhiteRatio
+    const preEntropy = preSamples.length ? median(preSamples.map((s) => s.entropy)) : outroEntropy
+
+    // Stage 3: Binary search the ~0.5s transition down to 0.02s precision (only 5 seeks!)
+    let lo = latestNonWhite ? latestNonWhite.timestamp : Math.max(0, earliestWhite.timestamp - 0.5)
+    let hi = earliestWhite.timestamp
+    for (let iter = 0; iter < 5 && hi - lo > 0.02; iter += 1) {
+      const mid = (lo + hi) / 2
+      const s = await sampleAt(mid)
+      if (s.whiteRatio >= ratioThreshold) {
+        hi = s.timestamp
+      } else {
+        lo = s.timestamp
+      }
+    }
+
+    // Walk backwards past any fade-to-white ramp frames (max 6 tiny 0.05s steps)
+    let cleanCutTime = hi
+    const rampThreshold = Math.min(0.45, Math.max(0.18, preWhiteRatio + 0.08))
+    for (let stepIdx = 1; stepIdx <= 6; stepIdx += 1) {
+      const probeT = hi - stepIdx * 0.05
+      if (probeT <= 0.2) break
+      const s = await sampleAt(probeT)
+      if (s.whiteRatio > rampThreshold) {
+        cleanCutTime = s.timestamp
+      } else {
+        break
+      }
+    }
+
+    // Extra 0.12s anti-white-flash safety margin
+    const refinedCut = Math.max(0.2, cleanCutTime - 0.12)
+    const outroDuration = Math.max(0, Number((duration - refinedCut).toFixed(3)))
+    const whiteJump = Math.max(0, outroWhiteRatio - preWhiteRatio)
+    const entropyDrop = Math.max(0, preEntropy - outroEntropy)
+    const hasPreContrast = preSamples.length >= 2 && preWhiteRatio < 0.65
+    const durationOk = outroDuration >= 0.7 && outroDuration <= 9.0
+
+    let score = 0
+    if (outroWhiteRatio >= ratioThreshold) score += 0.3 + Math.min(0.1, (outroWhiteRatio - ratioThreshold) * 0.5)
+    if (persistenceRatio >= 0.8) score += 0.2
+    if (hasPreContrast) score += Math.min(0.25, whiteJump * 0.45)
+    if (entropyDrop >= 0.6) score += Math.min(0.15, entropyDrop * 0.08)
+    if (!durationOk) score *= 0.45
+    if (!hasPreContrast) score *= 0.4
+
+    const confidence = Number(Math.min(1, Math.max(0, score)).toFixed(3))
+    const detected = confidence >= 0.55 && durationOk && hasPreContrast
+    const suggested = detected ? Number(refinedCut.toFixed(2)) : Number(duration.toFixed(2))
+
     return {
       video_id: videoId,
-      detected: false,
-      suggested_cut_time: duration,
-      confidence: 0,
-      outro_duration: 0,
-      preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
+      detected,
+      suggested_cut_time: suggested,
+      confidence,
+      outro_duration: detected ? outroDuration : 0,
+      preview_start_time: Math.max(0, Number((suggested - 2.0).toFixed(2))),
       scan_window_start: scanStart,
       scan_window_end: duration,
       coarse_fps: coarseFps,
       metrics: {
-        pre_white_ratio: Number(mean(coarseSamples.map((s) => s.whiteRatio)).toFixed(4)),
-        outro_white_ratio: Number(coarseSamples[coarseSamples.length - 1].whiteRatio.toFixed(4)),
-        pre_entropy: Number(mean(coarseSamples.map((s) => s.entropy)).toFixed(4)),
-        outro_entropy: Number(coarseSamples[coarseSamples.length - 1].entropy.toFixed(4)),
-        persistence_ratio: 0,
-        frames_analyzed: coarseSamples.length,
+        pre_white_ratio: Number(preWhiteRatio.toFixed(4)),
+        outro_white_ratio: Number(outroWhiteRatio.toFixed(4)),
+        pre_entropy: Number(preEntropy.toFixed(4)),
+        outro_entropy: Number(outroEntropy.toFixed(4)),
+        persistence_ratio: Number(persistenceRatio.toFixed(4)),
+        frames_analyzed: framesAnalyzed,
       },
-      message: 'No se detectó una cortinilla blanca final de Gemini Notebook. Puedes definir el punto de corte manualmente.',
+      message: detected
+        ? `Cortinilla blanca detectada y retrocedida automáticamente (-0.12s anti-destello) a ${suggested.toFixed(2)}s (confianza ${Math.round(confidence * 100)}%).`
+        : 'No se detectó una cortinilla blanca con confianza suficiente. Puedes elegir el punto de corte manualmente.',
       video_info: info,
     }
-  }
-
-  const tailSamples = coarseSamples.slice(tailStartIdx, tailEndIdx + 1)
-  const preSamples = coarseSamples.slice(0, tailStartIdx)
-  const outroWhiteRatio = mean(tailSamples.map((s) => s.whiteRatio))
-  const outroEntropy = mean(tailSamples.map((s) => s.entropy))
-  const persistenceRatio = mean(tailSamples.map((s) => (s.whiteRatio >= ratioThreshold ? 1 : 0)))
-  const coarseCutTime = coarseSamples[tailStartIdx].timestamp
-  const preWhiteRatio = preSamples.length ? median(preSamples.map((s) => s.whiteRatio)) : outroWhiteRatio
-  const preEntropy = preSamples.length ? median(preSamples.map((s) => s.entropy)) : outroEntropy
-
-  // Stage 2: Fine refinement (+/- 0.45s in 0.04s steps)
-  const fineStart = Math.max(0, coarseCutTime - 0.45)
-  const fineEnd = Math.min(duration - 0.02, coarseCutTime + 0.45)
-  const fineSamples = []
-  for (let t = fineStart; t <= fineEnd; t += 0.04) {
-    await seekVideo(video, t)
-    ctx.drawImage(video, 0, 0, cw, ch)
-    const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
-    fineSamples.push({ timestamp: Number(t.toFixed(3)), whiteRatio, entropy })
-  }
-
-  let refinedCut = coarseCutTime
-  if (fineSamples.length) {
-    let firstWhiteIdx = null
-    for (let i = 0; i < fineSamples.length; i += 1) {
-      if (fineSamples[i].whiteRatio >= ratioThreshold) {
-        const lookahead = fineSamples.slice(i, Math.min(fineSamples.length, i + 3))
-        if (mean(lookahead.map((x) => x.whiteRatio)) >= ratioThreshold) {
-          firstWhiteIdx = i
-          break
-        }
-      }
-    }
-    if (firstWhiteIdx !== null) {
-      // Walk backwards past any fade-to-white ramp frames until we return cleanly to content baseline
-      let cutIdx = firstWhiteIdx
-      const rampThreshold = Math.min(0.45, Math.max(0.18, preWhiteRatio + 0.08))
-      for (let back = 1; back <= Math.min(12, firstWhiteIdx); back += 1) {
-        const prev = fineSamples[firstWhiteIdx - back]
-        if (prev.whiteRatio > rampThreshold) {
-          cutIdx = firstWhiteIdx - back
-        } else {
-          break
-        }
-      }
-      // Step back an extra 0.12s safety margin so zero white flash remains at the end of the clip
-      const safetyMargin = 0.12
-      refinedCut = Math.max(0.2, fineSamples[cutIdx].timestamp - safetyMargin)
-    }
-  }
-
-  const outroDuration = Math.max(0, Number((duration - refinedCut).toFixed(3)))
-  const whiteJump = Math.max(0, outroWhiteRatio - preWhiteRatio)
-  const entropyDrop = Math.max(0, preEntropy - outroEntropy)
-  const hasPreContrast = preSamples.length >= 2 && preWhiteRatio < 0.65
-  const durationOk = outroDuration >= 0.7 && outroDuration <= 9.0
-
-  let score = 0
-  if (outroWhiteRatio >= ratioThreshold) score += 0.3 + Math.min(0.1, (outroWhiteRatio - ratioThreshold) * 0.5)
-  if (persistenceRatio >= 0.8) score += 0.2
-  if (hasPreContrast) score += Math.min(0.25, whiteJump * 0.45)
-  if (entropyDrop >= 0.6) score += Math.min(0.15, entropyDrop * 0.08)
-  if (!durationOk) score *= 0.45
-  if (!hasPreContrast) score *= 0.4
-
-  const confidence = Number(Math.min(1, Math.max(0, score)).toFixed(3))
-  const detected = confidence >= 0.55 && durationOk && hasPreContrast
-  const suggested = detected ? Number(refinedCut.toFixed(2)) : Number(duration.toFixed(2))
-
-  return {
-    video_id: videoId,
-    detected,
-    suggested_cut_time: suggested,
-    confidence,
-    outro_duration: detected ? outroDuration : 0,
-    preview_start_time: Math.max(0, Number((suggested - 2.0).toFixed(2))),
-    scan_window_start: scanStart,
-    scan_window_end: duration,
-    coarse_fps: coarseFps,
-    metrics: {
-      pre_white_ratio: Number(preWhiteRatio.toFixed(4)),
-      outro_white_ratio: Number(outroWhiteRatio.toFixed(4)),
-      pre_entropy: Number(preEntropy.toFixed(4)),
-      outro_entropy: Number(outroEntropy.toFixed(4)),
-      persistence_ratio: Number(persistenceRatio.toFixed(4)),
-      frames_analyzed: coarseSamples.length + fineSamples.length,
-    },
-    message: detected
-      ? `Cortinilla blanca detectada y retrocedida automáticamente (-0.12s anti-destello) a ${suggested.toFixed(2)}s (confianza ${Math.round(confidence * 100)}%).`
-      : 'No se detectó una cortinilla blanca con confianza suficiente. Puedes elegir el punto de corte manualmente.',
-    video_info: info,
-  }
   } finally {
     disposeVideoElement(video)
   }
@@ -573,7 +577,7 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
       '-crf',
       '17',
       '-preset',
-      'veryfast',
+      'superfast',
       '-pix_fmt',
       'yuv420p',
       '-c:a',
@@ -598,7 +602,7 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
         '-crf',
         '17',
         '-preset',
-        'veryfast',
+        'superfast',
         '-pix_fmt',
         'yuv420p',
         '-c:a',
@@ -627,7 +631,7 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
           probeVid = await loadVideoElement(probeUrl, rec.originalFilename)
           const dur = probeVid.duration || 0
           // Never allow stream copy in auto mode to overshoot past cutTime into white outro frames
-          if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.15)) {
+          if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.2)) {
             outBytes = candidate
             encodingMode = 'stream_copy'
           }
