@@ -1,6 +1,7 @@
 const DB_NAME = 'clipvault_studio_db'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const STORE_NAME = 'projects'
+const DRAFTS_STORE = 'drafts'
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -9,6 +10,9 @@ function openDb() {
       const db = req.result
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'id' })
+      }
+      if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
+        db.createObjectStore(DRAFTS_STORE, { keyPath: 'id' })
       }
     }
     req.onsuccess = () => resolve(req.result)
@@ -67,3 +71,44 @@ export async function getLocalStorageSummary() {
   return { count: items.length, totalBytes }
 }
 
+export async function putDraft(id, data) {
+  try {
+    const db = await openDb()
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DRAFTS_STORE, 'readwrite')
+      tx.objectStore(DRAFTS_STORE).put({ id, updatedAt: Date.now(), ...data })
+      tx.oncomplete = () => resolve(true)
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {
+    return false
+  }
+}
+
+export async function getDraft(id) {
+  try {
+    const db = await openDb()
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DRAFTS_STORE, 'readonly')
+      const req = tx.objectStore(DRAFTS_STORE).get(id)
+      req.onsuccess = () => resolve(req.result || null)
+      req.onerror = () => reject(req.error)
+    })
+  } catch {
+    return null
+  }
+}
+
+export async function deleteDraft(id) {
+  try {
+    const db = await openDb()
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DRAFTS_STORE, 'readwrite')
+      tx.objectStore(DRAFTS_STORE).delete(id)
+      tx.oncomplete = () => resolve(true)
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {
+    return false
+  }
+}

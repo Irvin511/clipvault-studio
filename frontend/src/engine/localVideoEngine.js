@@ -244,6 +244,38 @@ export async function registerLocalVideoBlob(blob, originalFilename) {
   }
 }
 
+export function registerPrecomputedVideoBlob(blob, originalFilename, videoInfo, thumbnailUrl) {
+  const videoId = makeId('vid')
+  const url = URL.createObjectURL(blob)
+  activeVideos.set(videoId, {
+    videoId,
+    blob,
+    url,
+    originalFilename: originalFilename || 'video.mp4',
+    thumbnailUrl: thumbnailUrl || null,
+    videoInfo: videoInfo || {
+      duration: 0,
+      width: 0,
+      height: 0,
+      fps: 30,
+      fps_fraction: '30/1',
+      aspect_ratio: '9:16',
+      bitrate_kbps: null,
+      video_codec: 'h264',
+      audio_codec: 'aac',
+      has_audio: true,
+      file_size_bytes: blob?.size || 0,
+    },
+  })
+  return {
+    video_id: videoId,
+    original_filename: originalFilename || 'video.mp4',
+    stream_url: url,
+    thumbnail_url: thumbnailUrl || null,
+    video_info: activeVideos.get(videoId).videoInfo,
+  }
+}
+
 export function getActiveVideoRecord(videoId) {
   return activeVideos.get(videoId) || null
 }
@@ -257,6 +289,258 @@ export function releaseActiveVideos(videoIds = []) {
       }
       activeVideos.delete(id)
     }
+  }
+}
+
+function drawFrameDataUrl(video, maxHeight = 260, quality = 0.56) {
+  const vw = video.videoWidth || 360
+  const vh = video.videoHeight || 640
+  const scale = Math.min(1, maxHeight / Math.max(vh, 1))
+  const cw = Math.max(1, Math.round(vw * scale))
+  const ch = Math.max(1, Math.round(vh * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = cw
+  canvas.height = ch
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(video, 0, 0, cw, ch)
+  return canvas.toDataURL('image/jpeg', quality)
+}
+
+/**
+ * Single-pass all-in-one video analyzer for batch mode:
+ * Opens the hardware <video> decoder ONCE (instead of 3 separate times!) to capture metadata,
+ * thumbnail, backward+binary-search outro cut point, AI keyframes, and final cut-frame preview.
+ */
+export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount = 2 } = {}) {
+  const videoId = makeId('vid')
+  const url = URL.createObjectURL(blob)
+  let video = null
+
+  try {
+    video = await loadVideoElement(url, originalFilename || '')
+    const duration = Number((video.duration || 0).toFixed(4))
+    const width = video.videoWidth || 0
+    const height = video.videoHeight || 0
+    const bitrateKbps = duration > 0 ? Number(((blob.size * 8) / duration / 1000).toFixed(1)) : null
+
+    const info = {
+      duration,
+      width,
+      height,
+      fps: 30,
+      fps_fraction: '30/1',
+      aspect_ratio: computeAspectRatio(width, height),
+      bitrate_kbps: bitrateKbps,
+      video_codec: 'h264',
+      audio_codec: 'aac',
+      has_audio: true,
+      file_size_bytes: blob.size,
+    }
+
+    const scanWindow = Math.min(10.0, duration)
+    const scanStart = Math.max(0, Number((duration - scanWindow).toFixed(3)))
+    const ratioThreshold = 0.75
+
+    const scale = Math.min(1, 140 / Math.max(width || 360, height || 640))
+    const cw = Math.max(16, Math.round((width || 360) * scale))
+    const ch = Math.max(16, Math.round((height || 640) * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = cw
+    canvas.height = ch
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+
+    let framesAnalyzed = 0
+    const sampleAt = async (t) => {
+      const clamped = Math.max(0, Math.min(Math.max(0, duration - 0.02), t))
+      await seekVideo(video, clamped)
+      ctx.drawImage(video, 0, 0, cw, ch)
+      const { whiteRatio, entropy } = analyzeCanvasFrame(ctx, cw, ch, 235)
+      framesAnalyzed += 1
+      return { timestamp: Number(clamped.toFixed(3)), whiteRatio, entropy }
+    }
+
+    let analysis
+    if (duration < 1.2) {
+      analysis = {
+        video_id: videoId,
+        detected: false,
+        suggested_cut_time: duration,
+        confidence: 0,
+        outro_duration: 0,
+        preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
+        scan_window_start: scanStart,
+        scan_window_end: duration,
+        coarse_fps: 5.0,
+        metrics: { frames_analyzed: 0 },
+        message: 'Video muy corto para detección automática.',
+        video_info: info,
+      }
+    } else {
+      const endProbeA = await sampleAt(Math.max(0, duration - 0.15))
+      const endProbeB = await sampleAt(Math.max(0, duration - 0.5))
+      const tailAnchor =
+        endProbeA.whiteRatio >= ratioThreshold
+          ? endProbeA
+          : endProbeB.whiteRatio >= ratioThreshold
+            ? endProbeB
+            : null
+
+      if (!tailAnchor) {
+        analysis = {
+          video_id: videoId,
+          detected: false,
+          suggested_cut_time: duration,
+          confidence: 0,
+          outro_duration: 0,
+          preview_start_time: Math.max(0, Number((duration - 2).toFixed(3))),
+          scan_window_start: scanStart,
+          scan_window_end: duration,
+          coarse_fps: 5.0,
+          metrics: { frames_analyzed: framesAnalyzed },
+          message: 'No se detectó cortinilla blanca final.',
+          video_info: info,
+        }
+      } else {
+        const tailSamples = [tailAnchor]
+        const preSamples = []
+        let earliestWhite = tailAnchor
+        let latestNonWhite = null
+        let nonWhiteStreak = 0
+
+        for (let t = tailAnchor.timestamp - 0.5; t >= scanStart; t -= 0.5) {
+          const s = await sampleAt(t)
+          if (s.whiteRatio >= ratioThreshold - 0.03) {
+            tailSamples.push(s)
+            earliestWhite = s
+            nonWhiteStreak = 0
+          } else {
+            if (!latestNonWhite) latestNonWhite = s
+            preSamples.push(s)
+            nonWhiteStreak += 1
+            if (nonWhiteStreak >= 2) break
+          }
+        }
+
+        if (latestNonWhite) {
+          const baseT1 = Math.max(0, latestNonWhite.timestamp - 0.7)
+          const baseT2 = Math.max(0, latestNonWhite.timestamp - 1.5)
+          if (baseT1 < latestNonWhite.timestamp - 0.15) preSamples.push(await sampleAt(baseT1))
+          if (baseT2 < baseT1 - 0.15) preSamples.push(await sampleAt(baseT2))
+        }
+
+        const outroWhiteRatio = mean(tailSamples.map((s) => s.whiteRatio))
+        const outroEntropy = mean(tailSamples.map((s) => s.entropy))
+        const persistenceRatio = mean(tailSamples.map((s) => (s.whiteRatio >= ratioThreshold ? 1 : 0)))
+        const preWhiteRatio = preSamples.length ? median(preSamples.map((s) => s.whiteRatio)) : outroWhiteRatio
+        const preEntropy = preSamples.length ? median(preSamples.map((s) => s.entropy)) : outroEntropy
+
+        let lo = latestNonWhite ? latestNonWhite.timestamp : Math.max(0, earliestWhite.timestamp - 0.5)
+        let hi = earliestWhite.timestamp
+        for (let iter = 0; iter < 5 && hi - lo > 0.02; iter += 1) {
+          const mid = (lo + hi) / 2
+          const s = await sampleAt(mid)
+          if (s.whiteRatio >= ratioThreshold) hi = s.timestamp
+          else lo = s.timestamp
+        }
+
+        let cleanCutTime = hi
+        const rampThreshold = Math.min(0.45, Math.max(0.18, preWhiteRatio + 0.08))
+        for (let stepIdx = 1; stepIdx <= 6; stepIdx += 1) {
+          const probeT = hi - stepIdx * 0.05
+          if (probeT <= 0.2) break
+          const s = await sampleAt(probeT)
+          if (s.whiteRatio > rampThreshold) cleanCutTime = s.timestamp
+          else break
+        }
+
+        const refinedCut = Math.max(0.2, cleanCutTime - 0.12)
+        const outroDuration = Math.max(0, Number((duration - refinedCut).toFixed(3)))
+        const whiteJump = Math.max(0, outroWhiteRatio - preWhiteRatio)
+        const entropyDrop = Math.max(0, preEntropy - outroEntropy)
+        const hasPreContrast = preSamples.length >= 2 && preWhiteRatio < 0.65
+        const durationOk = outroDuration >= 0.7 && outroDuration <= 9.0
+
+        let score = 0
+        if (outroWhiteRatio >= ratioThreshold) score += 0.3 + Math.min(0.1, (outroWhiteRatio - ratioThreshold) * 0.5)
+        if (persistenceRatio >= 0.8) score += 0.2
+        if (hasPreContrast) score += Math.min(0.25, whiteJump * 0.45)
+        if (entropyDrop >= 0.6) score += Math.min(0.15, entropyDrop * 0.08)
+        if (!durationOk) score *= 0.45
+        if (!hasPreContrast) score *= 0.4
+
+        const confidence = Number(Math.min(1, Math.max(0, score)).toFixed(3))
+        const detected = confidence >= 0.55 && durationOk && hasPreContrast
+        const suggested = detected ? Number(refinedCut.toFixed(2)) : Number(duration.toFixed(2))
+
+        analysis = {
+          video_id: videoId,
+          detected,
+          suggested_cut_time: suggested,
+          confidence,
+          outro_duration: detected ? outroDuration : 0,
+          preview_start_time: Math.max(0, Number((suggested - 2.0).toFixed(2))),
+          scan_window_start: scanStart,
+          scan_window_end: duration,
+          coarse_fps: 5.0,
+          metrics: { frames_analyzed: framesAnalyzed },
+          message: detected
+            ? `Cortinilla blanca detectada y retrocedida automáticamente (-0.12s anti-destello) a ${suggested.toFixed(2)}s.`
+            : 'No se detectó cortinilla blanca con confianza suficiente.',
+          video_info: info,
+        }
+      }
+    }
+
+    const effectiveDur = Math.max(
+      0.5,
+      Math.min(analysis.detected ? analysis.suggested_cut_time : duration, duration || 1)
+    )
+
+    // Capture exact final cut-frame preview right before cutTime
+    await seekVideo(video, Math.max(0.05, effectiveDur - 0.06))
+    const cutFrameDataUrl = drawFrameDataUrl(video, 300, 0.7)
+
+    // Capture AI keyframes + reuse the first keyframe as thumbnail (saves an extra seek!)
+    const fractions = frameCount <= 2 ? [0.22, 0.7] : [0.16, 0.48, 0.8]
+    const framesBase64 = []
+    let thumbnailUrl = null
+    for (let k = 0; k < fractions.length; k += 1) {
+      const t = Math.max(0.1, Math.min(effectiveDur - 0.1, effectiveDur * fractions[k]))
+      await seekVideo(video, t)
+      if (k === 0) {
+        thumbnailUrl = drawFrameDataUrl(video, 340, 0.78)
+        framesBase64.push(drawFrameDataUrl(video, 260, 0.55).split(',')[1])
+      } else {
+        framesBase64.push(drawFrameDataUrl(video, 260, 0.55).split(',')[1])
+      }
+    }
+
+    activeVideos.set(videoId, {
+      videoId,
+      blob,
+      url,
+      originalFilename: originalFilename || 'video.mp4',
+      thumbnailUrl,
+      videoInfo: info,
+    })
+
+    return {
+      uploaded: {
+        video_id: videoId,
+        original_filename: originalFilename || 'video.mp4',
+        stream_url: url,
+        thumbnail_url: thumbnailUrl,
+        video_info: info,
+      },
+      analysis,
+      framesBase64,
+      cutFrameDataUrl,
+    }
+  } catch (err) {
+    URL.revokeObjectURL(url)
+    throw err
+  } finally {
+    disposeVideoElement(video)
   }
 }
 
@@ -575,9 +859,9 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
       '-c:v',
       'libx264',
       '-crf',
-      '17',
+      '19',
       '-preset',
-      'superfast',
+      'ultrafast',
       '-pix_fmt',
       'yuv420p',
       '-c:a',
@@ -600,9 +884,9 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
         '-c:v',
         'libx264',
         '-crf',
-        '17',
+        '19',
         '-preset',
-        'superfast',
+        'ultrafast',
         '-pix_fmt',
         'yuv420p',
         '-c:a',
@@ -620,6 +904,7 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
     return ff.readFile(outputName)
   }
 
+  let probedCopyDuration = null
   try {
     if (mode === 'copy' || mode === 'auto') {
       const candidate = await runCopy()
@@ -631,8 +916,9 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
           probeVid = await loadVideoElement(probeUrl, rec.originalFilename)
           const dur = probeVid.duration || 0
           // Never allow stream copy in auto mode to overshoot past cutTime into white outro frames
-          if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.2)) {
+          if (mode === 'copy' || (dur <= cutTime + 0.04 && dur >= cutTime - 0.25)) {
             outBytes = candidate
+            probedCopyDuration = dur
             encodingMode = 'stream_copy'
           }
         } finally {
@@ -653,7 +939,14 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
   }
 
   const trimmedBlob = new Blob([outBytes.buffer], { type: 'video/mp4' })
-  const registered = await registerLocalVideoBlob(trimmedBlob, rec.originalFilename)
+  const finalDur = Number((probedCopyDuration || cutTime).toFixed(3))
+  const trimInfo = {
+    ...orig,
+    duration: finalDur,
+    file_size_bytes: trimmedBlob.size,
+    bitrate_kbps: finalDur > 0 ? Number(((trimmedBlob.size * 8) / finalDur / 1000).toFixed(1)) : orig.bitrate_kbps,
+  }
+  const registered = registerPrecomputedVideoBlob(trimmedBlob, rec.originalFilename, trimInfo, rec.thumbnailUrl)
   const trim = registered.video_info
 
   return {

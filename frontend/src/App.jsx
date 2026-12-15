@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Download, FolderKanban, Plus } from 'lucide-react'
 import { api } from './api/client'
 import { BatchAiStudioView } from './components/BatchAiStudioView'
@@ -8,9 +8,39 @@ import { LibraryView } from './components/LibraryView'
 import { ProjectDetailView } from './components/ProjectDetailView'
 import { Toast } from './components/Toast'
 import { VideoTrimmerView } from './components/VideoTrimmerView'
+import { deleteDraft, getDraft } from './engine/localVaultDb'
+import { registerPrecomputedVideoBlob } from './engine/localVideoEngine'
+
+const ACTIVE_SESSION_KEY = 'clipvault_active_session_v1'
+
+function readSavedSession() {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SESSION_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function saveActiveSession(session) {
+  try {
+    if (!session) {
+      localStorage.removeItem(ACTIVE_SESSION_KEY)
+    } else {
+      localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify({ ...session, ts: Date.now() }))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('repository') // repository | studio | published | settings
+  const initialSessionRef = useRef(readSavedSession())
+  const restoredSessionRef = useRef(false)
+
+  const [activeTab, setActiveTab] = useState(() =>
+    initialSessionRef.current?.view === 'batch_ai' ? 'batch_ai' : 'repository'
+  ) // repository | studio | batch_ai | published | settings
   const [detailState, setDetailState] = useState(null) // { mode: 'create', trimResult } | { mode: 'edit', project }
   const [driveStatus, setDriveStatus] = useState(null)
   const [projects, setProjects] = useState([])
@@ -34,6 +64,81 @@ export default function App() {
     const timer = setTimeout(() => setToast(null), 3200)
     return () => clearTimeout(timer)
   }, [toast])
+
+  // Persist active editing screen so switching apps on Android/Huawei restores exact view
+  useEffect(() => {
+    if (detailState?.mode === 'edit' && detailState.project?.id) {
+      saveActiveSession({ view: 'edit', projectId: detailState.project.id })
+    } else if (detailState?.mode === 'create') {
+      saveActiveSession({ view: 'create' })
+    } else if (activeTab === 'batch_ai') {
+      saveActiveSession({ view: 'batch_ai' })
+    } else if (restoredSessionRef.current) {
+      saveActiveSession(null)
+    }
+  }, [activeTab, detailState])
+
+  // Restore unfinished single-clip create screen from IndexedDB if Chrome reloaded while switching apps
+  useEffect(() => {
+    const sess = initialSessionRef.current
+    if (!sess) {
+      restoredSessionRef.current = true
+      return
+    }
+    if (sess.view === 'batch_ai') {
+      restoredSessionRef.current = true
+      return
+    }
+    if (sess.view === 'create') {
+      getDraft('single_create_draft')
+        .then((draft) => {
+          if (draft?.videoBlob && draft?.trimResultMeta) {
+            const reg = registerPrecomputedVideoBlob(
+              draft.videoBlob,
+              draft.originalFilename || draft.trimResultMeta.original_filename,
+              draft.trimResultMeta.trimmed_info,
+              draft.thumbnailUrl
+            )
+            setDetailState({
+              mode: 'create',
+              trimResult: {
+                ...draft.trimResultMeta,
+                trimmed_video_id: reg.video_id,
+                source_video_id: reg.video_id,
+                stream_url: reg.stream_url,
+                thumbnail_url: reg.thumbnail_url,
+              },
+            })
+          } else {
+            saveActiveSession(null)
+          }
+        })
+        .catch(() => saveActiveSession(null))
+        .finally(() => {
+          restoredSessionRef.current = true
+        })
+    }
+  }, [])
+
+  // Restore open project in Modo Publicar once cached/loaded projects arrive
+  useEffect(() => {
+    const sess = initialSessionRef.current
+    if (restoredSessionRef.current || sess?.view !== 'edit' || !sess.projectId) return
+    if (projects.length === 0) {
+      if (!loadingProjects) {
+        restoredSessionRef.current = true
+        saveActiveSession(null)
+      }
+      return
+    }
+    const found = projects.find((p) => p.id === sess.projectId)
+    if (found) {
+      setDetailState({ mode: 'edit', project: found })
+    } else if (!loadingProjects) {
+      saveActiveSession(null)
+    }
+    restoredSessionRef.current = true
+  }, [projects, loadingProjects])
 
   const loadDriveStatus = useCallback(async () => {
     try {
@@ -137,8 +242,14 @@ export default function App() {
   }
 
   const switchTab = (tab) => {
+    if (detailState?.mode === 'create') {
+      deleteDraft('single_create_draft')
+    }
     setDetailState(null)
     setActiveTab(tab)
+    if (tab !== 'batch_ai') {
+      saveActiveSession(null)
+    }
   }
 
   const handleDriveVideoSelected = (uploaded) => {
@@ -258,6 +369,10 @@ export default function App() {
             driveStatus={driveStatus}
             batchRemainingCount={detailState.mode === 'create' ? batchQueue.length : 0}
             onBack={(shouldRefresh) => {
+              if (detailState?.mode === 'create') {
+                deleteDraft('single_create_draft')
+              }
+              saveActiveSession(null)
               setDetailState(null)
               if (shouldRefresh) loadProjects({ silent: projects.length > 0 })
             }}

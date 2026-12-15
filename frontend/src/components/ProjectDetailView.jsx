@@ -22,6 +22,8 @@ import {
   X,
 } from 'lucide-react'
 import { api, IS_STANDALONE, resolveApiUrl } from '../api/client'
+import { deleteDraft, getDraft, putDraft } from '../engine/localVaultDb'
+import { getActiveVideoRecord } from '../engine/localVideoEngine'
 import {
   buildCombinedMetadataText,
   downloadTextFile,
@@ -31,6 +33,31 @@ import {
 import { MetadataCard } from './MetadataCard'
 import { CHANNEL_OPTIONS, ChannelBadge, STATUS_OPTIONS, StatusBadge } from './StatusBadge'
 import { TemplatesModal } from './TemplatesModal'
+
+const SINGLE_CREATE_DRAFT_ID = 'single_create_draft'
+
+function editDraftKey(projectId) {
+  return `clipvault_edit_draft_${projectId}`
+}
+
+function readEditDraft(projectId) {
+  if (!projectId) return null
+  try {
+    const raw = localStorage.getItem(editDraftKey(projectId))
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function clearEditDraft(projectId) {
+  if (!projectId) return
+  try {
+    localStorage.removeItem(editDraftKey(projectId))
+  } catch {
+    // ignore
+  }
+}
 
 const PLATFORMS = [
   { key: 'tiktok', label: 'TikTok' },
@@ -67,19 +94,36 @@ export function ProjectDetailView({
 }) {
   const isNew = mode === 'create'
   const isPending = !isNew && project?.source === 'pending_cache'
+  const initialEditDraft = !isNew && project?.id ? readEditDraft(project.id) : null
 
   const [title, setTitle] = useState(
-    isNew ? defaultTitleFromFilename(trimResult?.original_filename) : project?.title || ''
+    initialEditDraft?.title ??
+      (isNew ? defaultTitleFromFilename(trimResult?.original_filename) : project?.title || '')
   )
-  const [description, setDescription] = useState(isNew ? '' : project?.description || '')
-  const [pinnedMessage, setPinnedMessage] = useState(isNew ? '' : project?.pinned_message || '')
-  const [status, setStatus] = useState(isNew ? 'Listo para publicar' : project?.status || 'Borrador')
-  const [fechaPlaneada, setFechaPlaneada] = useState(isNew ? '' : project?.fecha_planeada || '')
-  const [notasInternas, setNotasInternas] = useState(isNew ? '' : project?.notas_internas || '')
-  const [canal, setCanal] = useState(isNew ? '' : project?.canal || '')
+  const [description, setDescription] = useState(
+    initialEditDraft?.description ?? (isNew ? '' : project?.description || '')
+  )
+  const [pinnedMessage, setPinnedMessage] = useState(
+    initialEditDraft?.pinnedMessage ?? (isNew ? '' : project?.pinned_message || '')
+  )
+  const [status, setStatus] = useState(
+    initialEditDraft?.status ?? (isNew ? 'Listo para publicar' : project?.status || 'Borrador')
+  )
+  const [fechaPlaneada, setFechaPlaneada] = useState(
+    initialEditDraft?.fechaPlaneada ?? (isNew ? '' : project?.fecha_planeada || '')
+  )
+  const [notasInternas, setNotasInternas] = useState(
+    initialEditDraft?.notasInternas ?? (isNew ? '' : project?.notas_internas || '')
+  )
+  const [canal, setCanal] = useState(initialEditDraft?.canal ?? (isNew ? '' : project?.canal || ''))
   const [plataformas, setPlataformas] = useState(() =>
-    isNew ? { tiktok: false, shorts: false, reels: false } : normalizePlatforms(project?.plataformas)
+    initialEditDraft?.plataformas
+      ? normalizePlatforms(initialEditDraft.plataformas)
+      : isNew
+        ? { tiktok: false, shorts: false, reels: false }
+        : normalizePlatforms(project?.plataformas)
   )
+  const [restoredDraft, setRestoredDraft] = useState(Boolean(initialEditDraft))
 
   const [saving, setSaving] = useState(false)
   const [publishing, setPublishing] = useState(false)
@@ -95,12 +139,132 @@ export function ProjectDetailView({
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
   const resolvedBlobUrlRef = useRef(null)
 
-  // Session copy tracking for "Modo Publicar" (1-minute workflow)
-  const [sessionCopied, setSessionCopied] = useState({
-    title: false,
-    description: false,
-    pinned: false,
-  })
+  // Session copy tracking for "Modo Publicar" (1-minute workflow) — also survives app switches!
+  const [sessionCopied, setSessionCopied] = useState(
+    initialEditDraft?.sessionCopied || {
+      title: false,
+      description: false,
+      pinned: false,
+    }
+  )
+
+  // Restore saved create-mode texts from IndexedDB if user returned after Android killed Chrome
+  useEffect(() => {
+    if (!isNew) return undefined
+    let active = true
+    getDraft(SINGLE_CREATE_DRAFT_ID)
+      .then((draft) => {
+        if (!active || !draft?.fields) return
+        if (draft.originalFilename && draft.originalFilename !== trimResult?.original_filename) return
+        const f = draft.fields
+        if (f.title !== undefined) setTitle(f.title)
+        if (f.description !== undefined) setDescription(f.description)
+        if (f.pinnedMessage !== undefined) setPinnedMessage(f.pinnedMessage)
+        if (f.status !== undefined) setStatus(f.status)
+        if (f.fechaPlaneada !== undefined) setFechaPlaneada(f.fechaPlaneada)
+        if (f.notasInternas !== undefined) setNotasInternas(f.notasInternas)
+        if (f.canal !== undefined) setCanal(f.canal)
+        if (f.plataformas) setPlataformas(normalizePlatforms(f.plataformas))
+        setRestoredDraft(true)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [isNew, trimResult?.original_filename])
+
+  const origPlat = normalizePlatforms(project?.plataformas)
+  const copiedCount = Object.values(sessionCopied).filter(Boolean).length
+  const hasUnsavedChanges =
+    !isNew &&
+    (title !== (project?.title || '') ||
+      description !== (project?.description || '') ||
+      pinnedMessage !== (project?.pinned_message || '') ||
+      status !== (project?.status || 'Borrador') ||
+      (fechaPlaneada || '') !== (project?.fecha_planeada || '') ||
+      (notasInternas || '') !== (project?.notas_internas || '') ||
+      (canal || '') !== (project?.canal || '') ||
+      plataformas.tiktok !== origPlat.tiktok ||
+      plataformas.shorts !== origPlat.shorts ||
+      plataformas.reels !== origPlat.reels)
+
+  // Auto-save edits continuously + on visibilitychange/pagehide so switching apps never loses text
+  const draftSnapRef = useRef(null)
+  draftSnapRef.current = {
+    isNew,
+    projectId: project?.id || null,
+    trimResult,
+    isEditDirty: hasUnsavedChanges || copiedCount > 0,
+    fields: {
+      title,
+      description,
+      pinnedMessage,
+      status,
+      fechaPlaneada,
+      notasInternas,
+      canal,
+      plataformas,
+      sessionCopied,
+    },
+  }
+
+  const flushDetailDraftNow = useCallback(() => {
+    const snap = draftSnapRef.current
+    if (!snap) return
+    if (snap.isNew && snap.trimResult) {
+      const rec = getActiveVideoRecord(snap.trimResult.trimmed_video_id)
+      putDraft(SINGLE_CREATE_DRAFT_ID, {
+        originalFilename: snap.trimResult.original_filename || '',
+        trimResultMeta: {
+          ...snap.trimResult,
+          stream_url: null,
+        },
+        videoBlob: rec?.blob || null,
+        thumbnailUrl: rec?.thumbnailUrl || snap.trimResult.thumbnail_url || null,
+        fields: snap.fields,
+      })
+      return
+    }
+    if (!snap.isNew && snap.projectId) {
+      if (!snap.isEditDirty) {
+        clearEditDraft(snap.projectId)
+        return
+      }
+      try {
+        localStorage.setItem(editDraftKey(snap.projectId), JSON.stringify(snap.fields))
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const timer = setTimeout(flushDetailDraftNow, 300)
+    return () => clearTimeout(timer)
+  }, [
+    flushDetailDraftNow,
+    title,
+    description,
+    pinnedMessage,
+    status,
+    fechaPlaneada,
+    notasInternas,
+    canal,
+    plataformas,
+    sessionCopied,
+  ])
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushDetailDraftNow()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', flushDetailDraftNow)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', flushDetailDraftNow)
+    }
+  }, [flushDetailDraftNow])
 
   // Auto-resolve ONLY instant local IndexedDB videos; Drive videos load lazily on demand
   // so opening a card to copy texts or mark as published is instantaneous and saves bandwidth!
@@ -157,22 +321,6 @@ export function ProjectDetailView({
       setLoadingVideo(false)
     }
   }, [project, resolvedStandaloneUrl])
-
-  const copiedCount = Object.values(sessionCopied).filter(Boolean).length
-
-  const origPlat = normalizePlatforms(project?.plataformas)
-  const hasUnsavedChanges =
-    !isNew &&
-    (title !== (project?.title || '') ||
-      description !== (project?.description || '') ||
-      pinnedMessage !== (project?.pinned_message || '') ||
-      status !== (project?.status || 'Borrador') ||
-      (fechaPlaneada || '') !== (project?.fecha_planeada || '') ||
-      (notasInternas || '') !== (project?.notas_internas || '') ||
-      (canal || '') !== (project?.canal || '') ||
-      plataformas.tiktok !== origPlat.tiktok ||
-      plataformas.shorts !== origPlat.shorts ||
-      plataformas.reels !== origPlat.reels)
 
   const videoStreamUrl = isNew
     ? resolveApiUrl(trimResult?.stream_url)
@@ -345,11 +493,46 @@ export function ProjectDetailView({
     return null
   }
 
+  const clearCurrentDraft = useCallback(() => {
+    if (isNew) {
+      deleteDraft(SINGLE_CREATE_DRAFT_ID)
+    } else if (project?.id) {
+      clearEditDraft(project.id)
+    }
+    setRestoredDraft(false)
+  }, [isNew, project?.id])
+
+  const handleDiscardDraft = () => {
+    clearCurrentDraft()
+    if (isNew) {
+      setTitle(defaultTitleFromFilename(trimResult?.original_filename))
+      setDescription('')
+      setPinnedMessage('')
+      setStatus('Listo para publicar')
+      setFechaPlaneada('')
+      setNotasInternas('')
+      setCanal('')
+      setPlataformas({ tiktok: false, shorts: false, reels: false })
+    } else if (project) {
+      setTitle(project.title || '')
+      setDescription(project.description || '')
+      setPinnedMessage(project.pinned_message || '')
+      setStatus(project.status || 'Borrador')
+      setFechaPlaneada(project.fecha_planeada || '')
+      setNotasInternas(project.notas_internas || '')
+      setCanal(project.canal || '')
+      setPlataformas(normalizePlatforms(project.plataformas))
+      setSessionCopied({ title: false, description: false, pinned: false })
+    }
+    onNotify?.('Borrador descartado', 'info')
+  }
+
   const handleSave = async () => {
     setSaving(true)
     try {
       const saved = await persistMetadata(status)
       if (saved) {
+        clearCurrentDraft()
         if (!isNew) {
           onNotify?.(
             isPending
@@ -377,6 +560,7 @@ export function ProjectDetailView({
     try {
       const updated = await persistMetadata(targetStatus)
       if (updated) {
+        clearCurrentDraft()
         setStatus(updated.status)
         if (targetStatus === 'Publicado') {
           onNotify?.('Video marcado como Publicado ✓ Movido a Publicados.', 'success')
@@ -410,6 +594,7 @@ export function ProjectDetailView({
       const res = await api.retryPendingSync(project.pending_job_id)
       onNotify?.(res.message, res.synced ? 'success' : 'error')
       if (res.synced) {
+        clearCurrentDraft()
         onSaved?.(res.project, project.pending_job_id)
       }
     } catch (err) {
@@ -423,6 +608,7 @@ export function ProjectDetailView({
     if (!project?.pending_job_id) return
     try {
       await api.deletePendingJob(project.pending_job_id)
+      clearCurrentDraft()
       onNotify?.('Borrador temporal eliminado.', 'info')
       if (onDeleted) {
         onDeleted(project.id)
@@ -478,6 +664,20 @@ export function ProjectDetailView({
           </button>
         </div>
       </div>
+
+      {/* Auto-Saved Draft Restored Notice */}
+      {restoredDraft && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+          <span className="font-medium">✓ Borrador recuperado automáticamente (no perdiste tus cambios)</span>
+          <button
+            type="button"
+            onClick={handleDiscardDraft}
+            className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+          >
+            Descartar
+          </button>
+        </div>
+      )}
 
       {/* Batch Queue Notice */}
       {isNew && batchRemainingCount > 0 && (
@@ -979,6 +1179,7 @@ export function ProjectDetailView({
                         setDeleting(true)
                         try {
                           const res = await api.deleteProject(project.id)
+                          clearCurrentDraft()
                           onNotify?.(res.message || 'Video publicado eliminado ✓', 'success')
                           if (onDeleted) {
                             onDeleted(project.id)

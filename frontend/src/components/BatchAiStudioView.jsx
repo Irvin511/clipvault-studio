@@ -21,7 +21,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, IS_STANDALONE } from '../api/client'
 import {
   capturePreviewFrameAtTime,
   extractSingleVideoAudioBase64,
@@ -33,9 +33,18 @@ import {
   setStoredGeminiApiKey,
   verifyGeminiApiKey,
 } from '../engine/geminiBatchMatcher'
-import { getActiveVideoRecord, releaseActiveVideos, resetFfmpegInstance } from '../engine/localVideoEngine'
+import { deleteDraft, getDraft, putDraft } from '../engine/localVaultDb'
+import {
+  analyzeVideoAllInOne,
+  getActiveVideoRecord,
+  registerPrecomputedVideoBlob,
+  releaseActiveVideos,
+  resetFfmpegInstance,
+} from '../engine/localVideoEngine'
 import { formatBytes } from '../utils/format'
 import { CHANNEL_OPTIONS, ChannelBadge, STATUS_OPTIONS } from './StatusBadge'
+
+const BATCH_DRAFT_ID = 'batch_ai_draft'
 
 const CUT_STEPS = [
   { label: '-0.5s', delta: -0.5 },
@@ -80,6 +89,8 @@ export function BatchAiStudioView({
   const [rawBulkText, setRawBulkText] = useState('')
   const [defaultStatus, setDefaultStatus] = useState('Listo para publicar')
   const [includeVoiceUpfront, setIncludeVoiceUpfront] = useState(false)
+  const [draftHydrated, setDraftHydrated] = useState(false)
+  const [restoredDraftBanner, setRestoredDraftBanner] = useState(false)
 
   const [progressPercent, setProgressPercent] = useState(0)
   const [progressTitle, setProgressTitle] = useState('')
@@ -96,6 +107,7 @@ export function BatchAiStudioView({
 
   const [saveResults, setSaveResults] = useState([]) // [{ id, title, state: 'pending'|'trimming'|'uploading'|'done'|'error', detail }]
   const activeVideoIdsRef = useRef([])
+  const latestDraftStateRef = useRef(null)
 
   // Keep phone/tablet screen awake while long 20-50 video batches are analyzing or uploading
   useEffect(() => {
@@ -115,6 +127,201 @@ export function BatchAiStudioView({
       }
     }
   }, [stage])
+
+  // Restore saved batch draft (videos + texts + AI confirmation edits) if phone/tablet reloaded Chrome
+  useEffect(() => {
+    let active = true
+    ;(async () => {
+      try {
+        const draft = await getDraft(BATCH_DRAFT_ID)
+        if (!active || !draft) {
+          if (active) setDraftHydrated(true)
+          return
+        }
+
+        if (draft.defaultStatus) setDefaultStatus(draft.defaultStatus)
+        if (typeof draft.includeVoiceUpfront === 'boolean') {
+          setIncludeVoiceUpfront(draft.includeVoiceUpfront)
+        }
+        if (draft.rawBulkText) setRawBulkText(draft.rawBulkText)
+        if (draft.scheduleStartDate) setScheduleStartDate(draft.scheduleStartDate)
+
+        if (draft.stage === 'confirm' && Array.isArray(draft.confirmItems) && draft.confirmItems.length > 0) {
+          const restoredIds = []
+          const restoredItems = []
+          for (const savedItem of draft.confirmItems) {
+            if (!savedItem.videoBlob) continue
+            const reg = registerPrecomputedVideoBlob(
+              savedItem.videoBlob,
+              savedItem.filename,
+              savedItem.analysis?.video_info,
+              savedItem.thumbnail_url
+            )
+            restoredIds.push(reg.video_id)
+            restoredItems.push({
+              ...savedItem,
+              videoBlob: undefined,
+              video_id: reg.video_id,
+              stream_url: reg.stream_url,
+              evidence: null,
+            })
+          }
+          if (restoredItems.length > 0 && active) {
+            activeVideoIdsRef.current = restoredIds
+            setTextPacks(Array.isArray(draft.textPacks) ? draft.textPacks : [])
+            setBatchItems(restoredItems)
+            setStage('confirm')
+            setRestoredDraftBanner(true)
+            setDraftHydrated(true)
+            return
+          }
+        }
+
+        if (Array.isArray(draft.setupFiles) && draft.setupFiles.length > 0 && active) {
+          const restoredFiles = draft.setupFiles
+            .filter((sf) => sf?.blob)
+            .map((sf) => {
+              try {
+                return new File([sf.blob], sf.name || 'video.mp4', {
+                  type: sf.type || sf.blob.type || 'video/mp4',
+                  lastModified: sf.lastModified || Date.now(),
+                })
+              } catch {
+                return sf.blob
+              }
+            })
+          if (restoredFiles.length > 0 || draft.rawBulkText) {
+            setSelectedFiles(restoredFiles)
+            setRestoredDraftBanner(true)
+          }
+        } else if (draft.rawBulkText && active) {
+          setRestoredDraftBanner(true)
+        }
+      } catch {
+        // ignore corrupt draft
+      } finally {
+        if (active) setDraftHydrated(true)
+      }
+    })()
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // Keep latest draft snapshot ref for immediate flush on app switch / tab hide
+  latestDraftStateRef.current = {
+    stage,
+    selectedFiles,
+    rawBulkText,
+    defaultStatus,
+    includeVoiceUpfront,
+    scheduleStartDate,
+    textPacks,
+    batchItems,
+  }
+
+  const persistBatchDraftNow = async () => {
+    const snap = latestDraftStateRef.current
+    if (!snap) return
+    if (snap.stage === 'confirm' && snap.batchItems.length > 0) {
+      const confirmItems = snap.batchItems.map((it) => {
+        const rec = getActiveVideoRecord(it.video_id)
+        return {
+          video_index: it.video_index,
+          filename: it.filename,
+          thumbnail_url: it.thumbnail_url,
+          analysis: it.analysis,
+          origDuration: it.origDuration,
+          detectedOutro: it.detectedOutro,
+          keepFull: it.keepFull,
+          cutTime: it.cutTime,
+          cutFrameDataUrl: it.cutFrameDataUrl,
+          packIndex: it.packIndex,
+          confidence: it.confidence,
+          matchReason: it.matchReason,
+          title: it.title,
+          description: it.description,
+          pinnedMessage: it.pinnedMessage,
+          canal: it.canal,
+          status: it.status,
+          fechaPlaneada: it.fechaPlaneada,
+          included: it.included,
+          videoBlob: rec?.blob || null,
+        }
+      })
+      await putDraft(BATCH_DRAFT_ID, {
+        stage: 'confirm',
+        rawBulkText: snap.rawBulkText,
+        defaultStatus: snap.defaultStatus,
+        includeVoiceUpfront: snap.includeVoiceUpfront,
+        scheduleStartDate: snap.scheduleStartDate,
+        textPacks: snap.textPacks,
+        confirmItems,
+      })
+      return
+    }
+
+    if (snap.stage === 'setup') {
+      if (!snap.selectedFiles.length && !snap.rawBulkText.trim()) {
+        await deleteDraft(BATCH_DRAFT_ID)
+        return
+      }
+      const setupFiles = snap.selectedFiles.map((f) => ({
+        name: f.name,
+        size: f.size,
+        type: f.type || 'video/mp4',
+        lastModified: f.lastModified || Date.now(),
+        blob: f,
+      }))
+      await putDraft(BATCH_DRAFT_ID, {
+        stage: 'setup',
+        rawBulkText: snap.rawBulkText,
+        defaultStatus: snap.defaultStatus,
+        includeVoiceUpfront: snap.includeVoiceUpfront,
+        scheduleStartDate: snap.scheduleStartDate,
+        setupFiles,
+      })
+    }
+  }
+
+  // Auto-save batch draft cleanly whenever user edits texts, files, or confirmation cards
+  useEffect(() => {
+    if (!draftHydrated) return undefined
+    if (stage !== 'setup' && stage !== 'confirm') return undefined
+    const timer = setTimeout(() => {
+      persistBatchDraftNow()
+    }, 450)
+    return () => clearTimeout(timer)
+  }, [
+    draftHydrated,
+    stage,
+    selectedFiles,
+    rawBulkText,
+    defaultStatus,
+    includeVoiceUpfront,
+    scheduleStartDate,
+    textPacks,
+    batchItems,
+  ])
+
+  // Flush draft immediately when user switches apps on Android/iOS
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        persistBatchDraftNow()
+      }
+    }
+    const onPageHide = () => {
+      persistBatchDraftNow()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', onPageHide)
+    }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -177,6 +384,20 @@ export function BatchAiStudioView({
     setSelectedFiles((prev) => prev.filter((_, idx) => idx !== index))
   }
 
+  const handleDiscardDraft = async () => {
+    releaseActiveVideos(activeVideoIdsRef.current)
+    activeVideoIdsRef.current = []
+    setSelectedFiles([])
+    setRawBulkText('')
+    setBatchItems([])
+    setTextPacks([])
+    setScheduleStartDate('')
+    setRestoredDraftBanner(false)
+    setStage('setup')
+    await deleteDraft(BATCH_DRAFT_ID)
+    onNotify?.('Borrador descartado.', 'info')
+  }
+
   const handleRunAiBatchAnalysis = async () => {
     setSetupError(null)
     if (!selectedFiles.length) {
@@ -200,7 +421,7 @@ export function BatchAiStudioView({
     setProgressTitle(
       includeVoiceUpfront
         ? '1/3 · Escaneando videos (cortinilla + capturas + voz)'
-        : '1/3 · Escaneando videos en modo rápido (cortinilla + capturas)'
+        : '1/3 · Escaneando videos en modo rápido (1 sola pasada)'
     )
     setProgressDetail(`Preparando ${selectedFiles.length} videos…`)
 
@@ -211,48 +432,85 @@ export function BatchAiStudioView({
     const frameCount = totalCount > 10 || !includeVoiceUpfront ? 2 : 3
 
     try {
-      // Step 1: Register each video, fast backward outro detection, and compact visual frames
+      // Step 1: Single-pass video analyzer (opens hardware decoder ONCE instead of 3x!)
       for (let i = 0; i < selectedFiles.length; i += 1) {
         const file = selectedFiles[i]
         const pct = Math.round(5 + ((i + 0.3) / selectedFiles.length) * 52)
         setProgressPercent(pct)
         setProgressDetail(`Video ${i + 1} de ${selectedFiles.length}: ${file.name}`)
 
-        const uploaded = await api.uploadVideo(file)
-        createdIds.push(uploaded.video_id)
-        activeVideoIdsRef.current = [...createdIds]
+        if (IS_STANDALONE) {
+          const singlePass = await analyzeVideoAllInOne(file, file.name, { frameCount })
+          const uploaded = singlePass.uploaded
+          const analysis = singlePass.analysis
+          createdIds.push(uploaded.video_id)
+          activeVideoIdsRef.current = [...createdIds]
 
-        const analysis = await api.analyzeOutro(uploaded.video_id)
-        const origDur = analysis.video_info?.duration || uploaded.info?.duration || 0
-        const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
-        const cutTime = hasOutro
-          ? Number(analysis.suggested_cut_time.toFixed(2))
-          : Number(Math.max(0.5, origDur).toFixed(2))
+          const origDur = analysis.video_info?.duration || 0
+          const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
+          const cutTime = hasOutro
+            ? Number(analysis.suggested_cut_time.toFixed(2))
+            : Number(Math.max(0.5, origDur).toFixed(2))
 
-        const rec = getActiveVideoRecord(uploaded.video_id)
-        const videoObjectUrl = rec?.url || uploaded.stream_url
-        const evidence = await extractVideoMultimodalEvidence(
-          rec?.blob || file,
-          videoObjectUrl,
-          cutTime,
-          origDur,
-          { includeAudio: includeVoiceUpfront, maxAudioSeconds: maxAudioSec, frameCount }
-        )
+          const audioBase64 = includeVoiceUpfront
+            ? await extractSingleVideoAudioBase64(file, maxAudioSec)
+            : null
 
-        prepared.push({
-          video_index: i,
-          video_id: uploaded.video_id,
-          filename: file.name,
-          stream_url: videoObjectUrl,
-          thumbnail_url: uploaded.thumbnail_url,
-          analysis,
-          origDuration: origDur,
-          detectedOutro: hasOutro,
-          keepFull: !hasOutro,
-          cutTime,
-          cutFrameDataUrl: evidence.cutFrameDataUrl,
-          evidence,
-        })
+          prepared.push({
+            video_index: i,
+            video_id: uploaded.video_id,
+            filename: file.name,
+            stream_url: uploaded.stream_url,
+            thumbnail_url: uploaded.thumbnail_url,
+            analysis,
+            origDuration: origDur,
+            detectedOutro: hasOutro,
+            keepFull: !hasOutro,
+            cutTime,
+            cutFrameDataUrl: singlePass.cutFrameDataUrl,
+            evidence: {
+              framesBase64: singlePass.framesBase64,
+              cutFrameDataUrl: singlePass.cutFrameDataUrl,
+              audioBase64,
+            },
+          })
+        } else {
+          const uploaded = await api.uploadVideo(file)
+          createdIds.push(uploaded.video_id)
+          activeVideoIdsRef.current = [...createdIds]
+
+          const analysis = await api.analyzeOutro(uploaded.video_id)
+          const origDur = analysis.video_info?.duration || uploaded.info?.duration || 0
+          const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
+          const cutTime = hasOutro
+            ? Number(analysis.suggested_cut_time.toFixed(2))
+            : Number(Math.max(0.5, origDur).toFixed(2))
+
+          const rec = getActiveVideoRecord(uploaded.video_id)
+          const videoObjectUrl = rec?.url || uploaded.stream_url
+          const evidence = await extractVideoMultimodalEvidence(
+            rec?.blob || file,
+            videoObjectUrl,
+            cutTime,
+            origDur,
+            { includeAudio: includeVoiceUpfront, maxAudioSeconds: maxAudioSec, frameCount }
+          )
+
+          prepared.push({
+            video_index: i,
+            video_id: uploaded.video_id,
+            filename: file.name,
+            stream_url: videoObjectUrl,
+            thumbnail_url: uploaded.thumbnail_url,
+            analysis,
+            origDuration: origDur,
+            detectedOutro: hasOutro,
+            keepFull: !hasOutro,
+            cutTime,
+            cutFrameDataUrl: evidence.cutFrameDataUrl,
+            evidence,
+          })
+        }
       }
 
       // Step 2: Parse pasted bulk text into structured packs (if provided)
@@ -635,6 +893,8 @@ export function BatchAiStudioView({
 
     setStage('done')
     if (errorCount === 0) {
+      await deleteDraft(BATCH_DRAFT_ID)
+      setRestoredDraftBanner(false)
       onNotify?.(`¡Listo! ${okCount} videos recortados y guardados ✓`, 'success')
     } else {
       onNotify?.(`${okCount} guardados y ${errorCount} con error. Puedes reintentar solo los fallidos.`, 'info')
@@ -677,10 +937,23 @@ export function BatchAiStudioView({
             Recorta y empareja varios videos de golpe
           </h1>
           <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-            Sube todos tus videos, pega tus textos juntos y la IA escucha la voz + mira las imágenes para asignar cada
-            Título, Descripción y Mensaje fijado automáticamente.
+            Sube todos tus videos, pega tus textos juntos y la IA asigna cada Título, Descripción y Mensaje fijado. Todo
+            se guarda en borrador automático aunque salgas de la app.
           </p>
         </div>
+
+        {restoredDraftBanner && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+            <span className="font-medium">✓ Borrador recuperado automáticamente (no perdiste tu avance)</span>
+            <button
+              type="button"
+              onClick={handleDiscardDraft}
+              className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+            >
+              Empezar de cero
+            </button>
+          </div>
+        )}
 
         {/* Inline Gemini API Key Setup Card */}
         {editingKey && (
@@ -1144,6 +1417,19 @@ export function BatchAiStudioView({
           para verificar que no quedó sábana blanca. Si alguno se cruzó, cámbialo en el selector y se intercambian solos.
         </p>
       </div>
+
+      {restoredDraftBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+          <span className="font-medium">✓ Borrador recuperado automáticamente (no perdiste tu avance)</span>
+          <button
+            type="button"
+            onClick={handleDiscardDraft}
+            className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+          >
+            Empezar de cero
+          </button>
+        </div>
+      )}
 
       {/* Quick Filter Pills for Large Batches (20-50+ videos) */}
       {(batchItems.length > 4 || reviewCount > 0) && (
