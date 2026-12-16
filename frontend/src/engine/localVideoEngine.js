@@ -93,15 +93,18 @@ function loadVideoElementOnce(url, label = '') {
     }
     const onError = () => {
       const code = video.error?.code
+      const mediaMsg = (video.error?.message || '').trim()
       cleanup()
       disposeVideoElement(video)
-      reject(
-        new Error(
-          label
-            ? `No se pudo leer "${label}" en el navegador (código ${code || '?'}). Verifica que sea .mp4 o .mov válido.`
-            : 'No se pudo leer el video en el navegador. Verifica que sea .mp4 o .mov válido.'
-        )
+      const detail = mediaMsg ? ` · ${mediaMsg}` : ''
+      const err = new Error(
+        label
+          ? `No se pudo leer "${label}" en el navegador (código ${code || '?'}${detail}). Verifica que sea .mp4 o .mov válido.`
+          : `No se pudo leer el video en el navegador (código ${code || '?'}${detail}). Verifica que sea .mp4 o .mov válido.`
       )
+      err.mediaCode = code || 0
+      err.mediaMessage = mediaMsg
+      reject(err)
     }
     const cleanup = () => {
       clearTimeout(timer)
@@ -125,6 +128,182 @@ async function loadVideoElement(url, label = '') {
     return loadVideoElementOnce(url, label).catch(() => {
       throw err
     })
+  }
+}
+
+async function diagnoseUnreadableBlob(blob, label, err) {
+  const name = label || blob?.name || 'video'
+  let headBytes
+  try {
+    const slice = await blob.slice(0, 2048).arrayBuffer()
+    headBytes = new Uint8Array(slice)
+  } catch (readErr) {
+    return {
+      canTryFfmpeg: false,
+      reason: `No se pudo abrir "${name}" desde tu dispositivo (${readErr?.name || 'archivo bloqueado'}). Si está en OneDrive/Drive asegúrate de descargarlo al equipo y vuelve a seleccionarlo.`,
+    }
+  }
+
+  if (!blob?.size || headBytes.length < 16) {
+    return {
+      canTryFfmpeg: false,
+      reason: `"${name}" está vacío (0 bytes o descarga interrumpida). Vuélvelo a descargar.`,
+    }
+  }
+
+  // Convert header bytes to printable ASCII to spot HTML/JSON or codec tags
+  let ascii = ''
+  for (let i = 0; i < Math.min(headBytes.length, 512); i += 1) {
+    const c = headBytes[i]
+    ascii += c >= 32 && c <= 126 ? String.fromCharCode(c) : ' '
+  }
+  const trimmedAscii = ascii.trim()
+  if (
+    trimmedAscii.startsWith('<!DOCTYPE') ||
+    trimmedAscii.startsWith('<html') ||
+    trimmedAscii.startsWith('<?xml') ||
+    trimmedAscii.startsWith('{')
+  ) {
+    return {
+      canTryFfmpeg: false,
+      reason: `"${name}" no es un video real (es un archivo web/descarga incompleta). Vuélvelo a descargar de NotebookLM.`,
+    }
+  }
+
+  const allZeros = headBytes.slice(0, 64).every((b) => b === 0)
+  if (allZeros) {
+    return {
+      canTryFfmpeg: false,
+      reason: `"${name}" parece estar corrupto o a medio descargar (datos vacíos al inicio). Vuélvelo a descargar.`,
+    }
+  }
+
+  const lowerAscii = ascii.toLowerCase()
+  const isHevc = lowerAscii.includes('hev1') || lowerAscii.includes('hvc1')
+  const isAv1 = lowerAscii.includes('av01')
+  const mediaHint = err?.mediaMessage ? ` (${err.mediaMessage})` : ''
+
+  return {
+    canTryFfmpeg: true,
+    codecHint: isHevc ? 'HEVC/H.265' : isAv1 ? 'AV1' : '',
+    reason: isHevc
+      ? `"${name}" usa formato HEVC (H.265) no compatible directo con tu navegador${mediaHint}.`
+      : `"${name}" tiene un formato o archivo dañado que Chrome no pudo abrir${mediaHint}.`,
+  }
+}
+
+async function transcodeToCompatibleMp4(blob, label, onStatus) {
+  const ff = await getLoadedFfmpeg()
+  const ext = (label || '').toLowerCase().endsWith('.mov') ? '.mov' : '.mp4'
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  const inputName = `fix_in_${stamp}${ext}`
+  const remuxName = `fix_remux_${stamp}.mp4`
+  const outName = `fix_out_${stamp}.mp4`
+
+  const inputBytes = new Uint8Array(await blob.arrayBuffer())
+  await ff.writeFile(inputName, inputBytes)
+
+  try {
+    // Pass 1: ultra-fast container remux (+faststart) in case only the MP4 header/moov was malformed
+    onStatus?.(`Reparando contenedor de "${label}"…`)
+    const remuxCode = await ff.exec([
+      '-i',
+      inputName,
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a?',
+      '-c',
+      'copy',
+      '-movflags',
+      '+faststart',
+      remuxName,
+    ])
+    if (remuxCode === 0) {
+      const remuxBytes = await ff.readFile(remuxName)
+      if (remuxBytes && remuxBytes.length > 1000) {
+        const remuxBlob = new Blob([remuxBytes.buffer], { type: 'video/mp4' })
+        const testUrl = URL.createObjectURL(remuxBlob)
+        try {
+          const testVid = await loadVideoElementOnce(testUrl, label)
+          disposeVideoElement(testVid)
+          URL.revokeObjectURL(testUrl)
+          return remuxBlob
+        } catch {
+          URL.revokeObjectURL(testUrl)
+        }
+      }
+    }
+
+    // Pass 2: fast H.264 + AAC transcode (fixes HEVC/H.265, weird profiles, and non-Chrome codecs)
+    onStatus?.(`Convirtiendo "${label}" a formato compatible H.264…`)
+    const code = await ff.exec([
+      '-i',
+      inputName,
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a?',
+      '-c:v',
+      'libx264',
+      '-crf',
+      '19',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      '-movflags',
+      '+faststart',
+      outName,
+    ])
+    if (code !== 0) {
+      throw new Error('FFmpeg no pudo decodificar el video (archivo dañado o incompleto).')
+    }
+    const outBytes = await ff.readFile(outName)
+    if (!outBytes || outBytes.length < 1000) {
+      throw new Error('FFmpeg generó un video vacío (archivo origen dañado).')
+    }
+    return new Blob([outBytes.buffer], { type: 'video/mp4' })
+  } finally {
+    await ff.deleteFile(inputName).catch(() => {})
+    await ff.deleteFile(remuxName).catch(() => {})
+    await ff.deleteFile(outName).catch(() => {})
+  }
+}
+
+async function loadPlayableVideoWithRepair(blob, originalFilename, onStatus) {
+  let workingBlob = blob
+  let url = URL.createObjectURL(workingBlob)
+  try {
+    const video = await loadVideoElement(url, originalFilename || '')
+    return { video, blob: workingBlob, url, repaired: false }
+  } catch (initialErr) {
+    URL.revokeObjectURL(url)
+    const diag = await diagnoseUnreadableBlob(workingBlob, originalFilename, initialErr)
+    if (!diag.canTryFfmpeg) {
+      throw new Error(diag.reason)
+    }
+
+    // Attempt automatic FFmpeg WASM repair/conversion to standard H.264 MP4
+    try {
+      const fixedBlob = await transcodeToCompatibleMp4(workingBlob, originalFilename || 'video.mp4', onStatus)
+      const fixedUrl = URL.createObjectURL(fixedBlob)
+      try {
+        const video = await loadVideoElementOnce(fixedUrl, originalFilename || '')
+        return { video, blob: fixedBlob, url: fixedUrl, repaired: true }
+      } catch (afterFixErr) {
+        URL.revokeObjectURL(fixedUrl)
+        throw afterFixErr
+      }
+    } catch {
+      throw new Error(
+        `${diag.reason} También falló la reparación automática — verifica que el video se reproduzca normalmente en tu equipo o vuélvelo a descargar.`
+      )
+    }
   }
 }
 
@@ -188,29 +367,33 @@ function mean(values) {
   return values.reduce((a, b) => a + b, 0) / values.length
 }
 
-export async function registerLocalVideoBlob(blob, originalFilename) {
+export async function registerLocalVideoBlob(blob, originalFilename, onStatus) {
   const videoId = makeId('vid')
-  const url = URL.createObjectURL(blob)
   let video = null
+  let workingBlob = blob
+  let url = null
   let duration = 0
   let width = 0
   let height = 0
   let thumbnailUrl = null
 
   try {
-    video = await loadVideoElement(url, originalFilename || '')
+    const loaded = await loadPlayableVideoWithRepair(blob, originalFilename || '', onStatus)
+    video = loaded.video
+    workingBlob = loaded.blob
+    url = loaded.url
     duration = Number((video.duration || 0).toFixed(4))
     width = video.videoWidth || 0
     height = video.videoHeight || 0
     thumbnailUrl = await captureThumbnailDataUrl(video)
   } catch (err) {
-    URL.revokeObjectURL(url)
+    if (url) URL.revokeObjectURL(url)
     throw err
   } finally {
     disposeVideoElement(video)
   }
 
-  const bitrateKbps = duration > 0 ? Number(((blob.size * 8) / duration / 1000).toFixed(1)) : null
+  const bitrateKbps = duration > 0 ? Number(((workingBlob.size * 8) / duration / 1000).toFixed(1)) : null
 
   const videoInfo = {
     duration,
@@ -223,12 +406,12 @@ export async function registerLocalVideoBlob(blob, originalFilename) {
     video_codec: 'h264',
     audio_codec: 'aac',
     has_audio: true,
-    file_size_bytes: blob.size,
+    file_size_bytes: workingBlob.size,
   }
 
   activeVideos.set(videoId, {
     videoId,
-    blob,
+    blob: workingBlob,
     url,
     originalFilename: originalFilename || 'video.mp4',
     thumbnailUrl,
@@ -311,17 +494,23 @@ function drawFrameDataUrl(video, maxHeight = 260, quality = 0.56) {
  * Opens the hardware <video> decoder ONCE (instead of 3 separate times!) to capture metadata,
  * thumbnail, backward+binary-search outro cut point, AI keyframes, and final cut-frame preview.
  */
-export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount = 2 } = {}) {
+export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount = 2, onStatus } = {}) {
   const videoId = makeId('vid')
-  const url = URL.createObjectURL(blob)
+  let workingBlob = blob
+  let url = null
   let video = null
+  let repaired = false
 
   try {
-    video = await loadVideoElement(url, originalFilename || '')
+    const loaded = await loadPlayableVideoWithRepair(blob, originalFilename || '', onStatus)
+    video = loaded.video
+    workingBlob = loaded.blob
+    url = loaded.url
+    repaired = loaded.repaired
     const duration = Number((video.duration || 0).toFixed(4))
     const width = video.videoWidth || 0
     const height = video.videoHeight || 0
-    const bitrateKbps = duration > 0 ? Number(((blob.size * 8) / duration / 1000).toFixed(1)) : null
+    const bitrateKbps = duration > 0 ? Number(((workingBlob.size * 8) / duration / 1000).toFixed(1)) : null
 
     const info = {
       duration,
@@ -334,7 +523,7 @@ export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount 
       video_codec: 'h264',
       audio_codec: 'aac',
       has_audio: true,
-      file_size_bytes: blob.size,
+      file_size_bytes: workingBlob.size,
     }
 
     const scanWindow = Math.min(10.0, duration)
@@ -517,7 +706,7 @@ export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount 
 
     activeVideos.set(videoId, {
       videoId,
-      blob,
+      blob: workingBlob,
       url,
       originalFilename: originalFilename || 'video.mp4',
       thumbnailUrl,
@@ -535,9 +724,11 @@ export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount 
       analysis,
       framesBase64,
       cutFrameDataUrl,
+      blob: workingBlob,
+      repaired,
     }
   } catch (err) {
-    URL.revokeObjectURL(url)
+    if (url) URL.revokeObjectURL(url)
     throw err
   } finally {
     disposeVideoElement(video)

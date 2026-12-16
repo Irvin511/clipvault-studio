@@ -96,6 +96,7 @@ export function BatchAiStudioView({
   const [progressTitle, setProgressTitle] = useState('')
   const [progressDetail, setProgressDetail] = useState('')
   const [setupError, setSetupError] = useState(null)
+  const [skippedVideos, setSkippedVideos] = useState([])
 
   const [textPacks, setTextPacks] = useState([])
   const [batchItems, setBatchItems] = useState([])
@@ -400,6 +401,7 @@ export function BatchAiStudioView({
 
   const handleRunAiBatchAnalysis = async () => {
     setSetupError(null)
+    setSkippedVideos([])
     if (!selectedFiles.length) {
       setSetupError('Selecciona al menos 1 video para comenzar.')
       return
@@ -426,91 +428,109 @@ export function BatchAiStudioView({
     setProgressDetail(`Preparando ${selectedFiles.length} videos…`)
 
     const prepared = []
+    const skipped = []
     const createdIds = []
     const totalCount = selectedFiles.length
     const maxAudioSec = totalCount > 12 ? 7 : 8
     const frameCount = totalCount > 10 || !includeVoiceUpfront ? 2 : 3
 
     try {
-      // Step 1: Single-pass video analyzer (opens hardware decoder ONCE instead of 3x!)
+      // Step 1: Single-pass video analyzer (opens hardware decoder ONCE + auto-repairs incompatible files)
       for (let i = 0; i < selectedFiles.length; i += 1) {
         const file = selectedFiles[i]
         const pct = Math.round(5 + ((i + 0.3) / selectedFiles.length) * 52)
         setProgressPercent(pct)
         setProgressDetail(`Video ${i + 1} de ${selectedFiles.length}: ${file.name}`)
 
-        if (IS_STANDALONE) {
-          const singlePass = await analyzeVideoAllInOne(file, file.name, { frameCount })
-          const uploaded = singlePass.uploaded
-          const analysis = singlePass.analysis
-          createdIds.push(uploaded.video_id)
-          activeVideoIdsRef.current = [...createdIds]
+        try {
+          if (IS_STANDALONE) {
+            const singlePass = await analyzeVideoAllInOne(file, file.name, {
+              frameCount,
+              onStatus: (msg) => setProgressDetail(`Video ${i + 1}/${selectedFiles.length}: ${msg}`),
+            })
+            const uploaded = singlePass.uploaded
+            const analysis = singlePass.analysis
+            createdIds.push(uploaded.video_id)
+            activeVideoIdsRef.current = [...createdIds]
 
-          const origDur = analysis.video_info?.duration || 0
-          const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
-          const cutTime = hasOutro
-            ? Number(analysis.suggested_cut_time.toFixed(2))
-            : Number(Math.max(0.5, origDur).toFixed(2))
+            const origDur = analysis.video_info?.duration || 0
+            const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
+            const cutTime = hasOutro
+              ? Number(analysis.suggested_cut_time.toFixed(2))
+              : Number(Math.max(0.5, origDur).toFixed(2))
 
-          const audioBase64 = includeVoiceUpfront
-            ? await extractSingleVideoAudioBase64(file, maxAudioSec)
-            : null
+            const audioBase64 = includeVoiceUpfront
+              ? await extractSingleVideoAudioBase64(singlePass.blob || file, maxAudioSec)
+              : null
 
-          prepared.push({
-            video_index: i,
-            video_id: uploaded.video_id,
-            filename: file.name,
-            stream_url: uploaded.stream_url,
-            thumbnail_url: uploaded.thumbnail_url,
-            analysis,
-            origDuration: origDur,
-            detectedOutro: hasOutro,
-            keepFull: !hasOutro,
-            cutTime,
-            cutFrameDataUrl: singlePass.cutFrameDataUrl,
-            evidence: {
-              framesBase64: singlePass.framesBase64,
+            prepared.push({
+              video_index: prepared.length,
+              video_id: uploaded.video_id,
+              filename: file.name,
+              stream_url: uploaded.stream_url,
+              thumbnail_url: uploaded.thumbnail_url,
+              analysis,
+              origDuration: origDur,
+              detectedOutro: hasOutro,
+              keepFull: !hasOutro,
+              cutTime,
               cutFrameDataUrl: singlePass.cutFrameDataUrl,
-              audioBase64,
-            },
-          })
-        } else {
-          const uploaded = await api.uploadVideo(file)
-          createdIds.push(uploaded.video_id)
-          activeVideoIdsRef.current = [...createdIds]
+              evidence: {
+                framesBase64: singlePass.framesBase64,
+                cutFrameDataUrl: singlePass.cutFrameDataUrl,
+                audioBase64,
+              },
+            })
+          } else {
+            const uploaded = await api.uploadVideo(file)
+            createdIds.push(uploaded.video_id)
+            activeVideoIdsRef.current = [...createdIds]
 
-          const analysis = await api.analyzeOutro(uploaded.video_id)
-          const origDur = analysis.video_info?.duration || uploaded.info?.duration || 0
-          const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
-          const cutTime = hasOutro
-            ? Number(analysis.suggested_cut_time.toFixed(2))
-            : Number(Math.max(0.5, origDur).toFixed(2))
+            const analysis = await api.analyzeOutro(uploaded.video_id)
+            const origDur = analysis.video_info?.duration || uploaded.info?.duration || 0
+            const hasOutro = Boolean(analysis.detected && analysis.suggested_cut_time > 0.3)
+            const cutTime = hasOutro
+              ? Number(analysis.suggested_cut_time.toFixed(2))
+              : Number(Math.max(0.5, origDur).toFixed(2))
 
-          const rec = getActiveVideoRecord(uploaded.video_id)
-          const videoObjectUrl = rec?.url || uploaded.stream_url
-          const evidence = await extractVideoMultimodalEvidence(
-            rec?.blob || file,
-            videoObjectUrl,
-            cutTime,
-            origDur,
-            { includeAudio: includeVoiceUpfront, maxAudioSeconds: maxAudioSec, frameCount }
-          )
+            const rec = getActiveVideoRecord(uploaded.video_id)
+            const videoObjectUrl = rec?.url || uploaded.stream_url
+            const evidence = await extractVideoMultimodalEvidence(
+              rec?.blob || file,
+              videoObjectUrl,
+              cutTime,
+              origDur,
+              { includeAudio: includeVoiceUpfront, maxAudioSeconds: maxAudioSec, frameCount }
+            )
 
-          prepared.push({
-            video_index: i,
-            video_id: uploaded.video_id,
+            prepared.push({
+              video_index: prepared.length,
+              video_id: uploaded.video_id,
+              filename: file.name,
+              stream_url: videoObjectUrl,
+              thumbnail_url: uploaded.thumbnail_url,
+              analysis,
+              origDuration: origDur,
+              detectedOutro: hasOutro,
+              keepFull: !hasOutro,
+              cutTime,
+              cutFrameDataUrl: evidence.cutFrameDataUrl,
+              evidence,
+            })
+          }
+        } catch (videoErr) {
+          skipped.push({
             filename: file.name,
-            stream_url: videoObjectUrl,
-            thumbnail_url: uploaded.thumbnail_url,
-            analysis,
-            origDuration: origDur,
-            detectedOutro: hasOutro,
-            keepFull: !hasOutro,
-            cutTime,
-            cutFrameDataUrl: evidence.cutFrameDataUrl,
-            evidence,
+            reason: videoErr?.message || 'No se pudo leer este video.',
           })
         }
+      }
+
+      setSkippedVideos(skipped)
+
+      if (prepared.length === 0) {
+        const firstReason = skipped[0]?.reason || 'No se pudo leer ninguno de los videos seleccionados.'
+        throw new Error(firstReason)
       }
 
       // Step 2: Parse pasted bulk text into structured packs (if provided)
@@ -1428,6 +1448,21 @@ export function BatchAiStudioView({
           >
             Empezar de cero
           </button>
+        </div>
+      )}
+
+      {skippedVideos.length > 0 && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-3 text-xs text-amber-200 space-y-1.5">
+          <p className="font-semibold">
+            ⚠️ Se {skippedVideos.length === 1 ? 'omitió 1 video dañado o ilegible' : `omitieron ${skippedVideos.length} videos dañados o ilegibles`} (el resto del lote continuó normalmente):
+          </p>
+          <ul className="space-y-1 text-[11px] text-amber-100/90">
+            {skippedVideos.map((sv, idx) => (
+              <li key={`${sv.filename}-${idx}`}>
+                • <strong>{sv.filename}</strong>: {sv.reason}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
