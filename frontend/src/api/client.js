@@ -12,6 +12,7 @@ import {
   setStoredRootFolder,
   trashBrowserDriveProject,
   updateBrowserDriveMetadata,
+  updateBrowserDriveProjectVideo,
   uploadProjectToBrowserDrive,
 } from '../engine/browserDriveClient'
 import {
@@ -27,6 +28,7 @@ import {
   registerLocalVideoBlob,
   releaseActiveVideos,
   trimVideoInBrowser,
+  trimVideoRangeInBrowser,
 } from '../engine/localVideoEngine'
 
 export const IS_STANDALONE =
@@ -160,6 +162,10 @@ const standaloneApi = {
 
   async trimVideo(videoId, cutTime, mode = 'auto') {
     return trimVideoInBrowser(videoId, cutTime, mode)
+  },
+
+  async trimVideoRange(videoId, startTime, endTime, mode = 'auto') {
+    return trimVideoRangeInBrowser(videoId, startTime, endTime, mode)
   },
 
   async saveProject(payload) {
@@ -324,6 +330,46 @@ const standaloneApi = {
     }
 
     return updateBrowserDriveMetadata(projectId, payload)
+  },
+
+  async replaceProjectVideo(projectId, trimmedVideoId, videoMetaUpdates = {}) {
+    const rec = getActiveVideoRecord(trimmedVideoId)
+    if (!rec?.blob) {
+      throw new Error('El video editado ya no está en memoria. Intenta de nuevo.')
+    }
+
+    if (projectId.startsWith('pending_')) {
+      const localRec = await getLocalProject(projectId)
+      if (!localRec) throw new Error('Proyecto local no encontrado.')
+      const nowIso = new Date().toISOString()
+      localRec.video_blob = rec.blob
+      if (rec.thumbnailUrl) {
+        localRec.thumbnail_data_url = rec.thumbnailUrl
+      }
+      localRec.metadata = {
+        ...localRec.metadata,
+        cut_timestamp: videoMetaUpdates.cut_timestamp ?? localRec.metadata?.cut_timestamp ?? null,
+        original_duration: videoMetaUpdates.original_duration ?? localRec.metadata?.original_duration ?? null,
+        trimmed_duration: videoMetaUpdates.trimmed_duration ?? localRec.metadata?.trimmed_duration ?? null,
+        original_filename: videoMetaUpdates.original_filename || localRec.metadata?.original_filename || null,
+        encoding_mode: videoMetaUpdates.encoding_mode || localRec.metadata?.encoding_mode || null,
+        resolution: videoMetaUpdates.resolution || localRec.metadata?.resolution || null,
+        fps: videoMetaUpdates.fps ?? localRec.metadata?.fps ?? null,
+        updated_at: nowIso,
+      }
+      await putLocalProject(localRec)
+      releaseActiveVideos([trimmedVideoId])
+      return localRecordToProjectItem(localRec)
+    }
+
+    const updatedProject = await updateBrowserDriveProjectVideo(
+      projectId,
+      rec.blob,
+      videoMetaUpdates,
+      rec.thumbnailUrl
+    )
+    releaseActiveVideos([trimmedVideoId])
+    return updatedProject
   },
 
   async retryPendingSync(jobId) {

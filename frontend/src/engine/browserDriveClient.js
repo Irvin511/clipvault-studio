@@ -813,3 +813,109 @@ export async function trashBrowserDriveProject(folderId) {
   return true
 }
 
+export async function updateBrowserDriveProjectVideo(
+  folderId,
+  newVideoBlob,
+  videoMetaUpdates = {},
+  fallbackThumbnailUrl = null
+) {
+  const prevCache = readDriveProjectsCache()
+  const cachedProj = prevCache[folderId]?.project
+
+  let folderName = cachedProj?.folder_name || ''
+  let folderLink = cachedProj?.folder_web_view_link || null
+  let folderCreated = cachedProj?.created_at || ''
+  let metaFileId = cachedProj?._metaFileId || null
+  let txtFileId = cachedProj?._txtFileId || null
+  let videoFileId = cachedProj?.video_file_id || null
+  let videoWebViewLink = cachedProj?.video_web_view_link || null
+  let existing = cachedProj ? { ...cachedProj } : {}
+
+  if (!videoFileId || !metaFileId || !txtFileId) {
+    const [folder, childrenResp] = await Promise.all([
+      driveFetchJson(`/drive/v3/files/${folderId}?fields=id,name,webViewLink,createdTime`),
+      driveFetchJson(
+        `/drive/v3/files?q=${encodeURIComponent(`'${folderId}' in parents and trashed = false`)}&pageSize=10&fields=files(id,name,webViewLink,thumbnailLink)`
+      ),
+    ])
+    folderName = folder.name
+    folderLink = folder.webViewLink || null
+    folderCreated = folder.createdTime || ''
+    const map = {}
+    for (const c of childrenResp.files || []) map[c.name] = c
+    metaFileId = map['metadatos.json']?.id || metaFileId
+    txtFileId = map['metadatos.txt']?.id || txtFileId
+    videoFileId = map['video_editado.mp4']?.id || videoFileId
+    videoWebViewLink = map['video_editado.mp4']?.webViewLink || videoWebViewLink
+
+    if (metaFileId && !cachedProj) {
+      try {
+        const res = await driveFetch(`/drive/v3/files/${metaFileId}?alt=media`)
+        existing = await res.json()
+      } catch {
+        existing = {}
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString()
+  const updatedMeta = {
+    title: existing.title || folderName || 'Sin título',
+    description: existing.description || '',
+    pinned_message: existing.pinned_message || '',
+    status: existing.status || 'Borrador',
+    fecha_planeada: existing.fecha_planeada || null,
+    fecha_publicacion: existing.fecha_publicacion || null,
+    notas_internas: existing.notas_internas || null,
+    canal: existing.canal || null,
+    plataformas: normalizePlatforms(existing.plataformas),
+    created_at: existing.created_at || folderCreated || nowIso,
+    updated_at: nowIso,
+    cut_timestamp: videoMetaUpdates.cut_timestamp ?? existing.cut_timestamp ?? null,
+    original_duration: videoMetaUpdates.original_duration ?? existing.original_duration ?? null,
+    trimmed_duration: videoMetaUpdates.trimmed_duration ?? existing.trimmed_duration ?? null,
+    original_filename: videoMetaUpdates.original_filename || existing.original_filename || null,
+    encoding_mode: videoMetaUpdates.encoding_mode || existing.encoding_mode || null,
+    resolution: videoMetaUpdates.resolution || existing.resolution || null,
+    fps: videoMetaUpdates.fps ?? existing.fps ?? null,
+  }
+
+  const jsonBlob = new Blob([JSON.stringify(updatedMeta, null, 2)], { type: 'application/json' })
+  const txtBlob = new Blob([formatMetadataTxt(updatedMeta)], { type: 'text/plain; charset=utf-8' })
+
+  const [videoRes, jsonRes, txtRes] = await Promise.all([
+    videoFileId
+      ? uploadMultipartFile({}, newVideoBlob, 'video/mp4', videoFileId)
+      : uploadMultipartFile({ name: 'video_editado.mp4', parents: [folderId] }, newVideoBlob, 'video/mp4'),
+    metaFileId
+      ? uploadMultipartFile({}, jsonBlob, 'application/json', metaFileId)
+      : uploadMultipartFile({ name: 'metadatos.json', parents: [folderId] }, jsonBlob, 'application/json'),
+    txtFileId
+      ? uploadMultipartFile({}, txtBlob, 'text/plain; charset=utf-8', txtFileId)
+      : uploadMultipartFile({ name: 'metadatos.txt', parents: [folderId] }, txtBlob, 'text/plain; charset=utf-8'),
+  ])
+
+  const finalVideoId = videoRes?.id || videoFileId
+  if (finalVideoId) {
+    cacheVideoBlob(finalVideoId, newVideoBlob)
+  }
+
+  const updatedProject = {
+    id: folderId,
+    folder_id: folderId,
+    folder_name: folderName,
+    ...updatedMeta,
+    video_file_id: finalVideoId || null,
+    video_web_view_link: videoRes?.webViewLink || videoWebViewLink || null,
+    folder_web_view_link: folderLink,
+    thumbnail_url: fallbackThumbnailUrl || videoRes?.thumbnailLink || cachedProj?.thumbnail_url || null,
+    source: 'drive',
+    _metaFileId: jsonRes?.id || metaFileId,
+    _txtFileId: txtRes?.id || txtFileId,
+    _metaModifiedTime: jsonRes?.modifiedTime || nowIso,
+  }
+  upsertCachedDriveProject(updatedProject)
+  return updatedProject
+}
+
+

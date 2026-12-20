@@ -1159,3 +1159,119 @@ export async function trimVideoInBrowser(videoId, cutTime, mode = 'auto') {
     },
   }
 }
+
+/**
+ * Trim a video with both an optional startTime (>0) and endTime (<= duration).
+ * Used when editing/re-trimming a video that is already saved in the Repository.
+ */
+export async function trimVideoRangeInBrowser(videoId, startTime = 0, endTime = null, mode = 'auto') {
+  const rec = activeVideos.get(videoId)
+  if (!rec) {
+    throw new Error('Video fuente no encontrado. Vuelve a abrir el editor.')
+  }
+  const orig = rec.videoInfo
+  const safeStart = Math.max(0, Math.min(orig.duration - 0.3, Number(startTime) || 0))
+  const safeEnd = Math.max(
+    safeStart + 0.25,
+    Math.min(orig.duration, endTime != null ? Number(endTime) : orig.duration)
+  )
+
+  // If trimming only from the end (or keeping uncut), reuse fast trimVideoInBrowser!
+  if (safeStart <= 0.05) {
+    return trimVideoInBrowser(videoId, safeEnd, mode)
+  }
+
+  const clipDuration = Number((safeEnd - safeStart).toFixed(3))
+  const ff = await getLoadedFfmpeg()
+  const ext = rec.originalFilename.toLowerCase().endsWith('.mov') ? '.mov' : '.mp4'
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  const inputName = `rng_in_${stamp}${ext}`
+  const outputName = `rng_out_${stamp}.mp4`
+
+  const inputBytes = new Uint8Array(await rec.blob.arrayBuffer())
+  await ff.writeFile(inputName, inputBytes)
+
+  let outBytes = null
+  try {
+    const code = await ff.exec([
+      '-ss',
+      safeStart.toFixed(3),
+      '-i',
+      inputName,
+      '-t',
+      clipDuration.toFixed(3),
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a?',
+      '-c:v',
+      'libx264',
+      '-crf',
+      '19',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-movflags',
+      '+faststart',
+      outputName,
+    ])
+    if (code !== 0) {
+      throw new Error('FFmpeg WebAssembly no pudo recortar el rango seleccionado.')
+    }
+    outBytes = await ff.readFile(outputName)
+  } finally {
+    await ff.deleteFile(inputName).catch(() => {})
+    await ff.deleteFile(outputName).catch(() => {})
+  }
+
+  const trimmedBlob = new Blob([outBytes.buffer], { type: 'video/mp4' })
+  // Generate a fresh thumbnail from the newly trimmed clip
+  let freshThumb = rec.thumbnailUrl
+  const thumbUrl = URL.createObjectURL(trimmedBlob)
+  let thumbVid = null
+  try {
+    thumbVid = await loadVideoElementOnce(thumbUrl, rec.originalFilename)
+    freshThumb = await captureThumbnailDataUrl(thumbVid)
+  } catch {
+    // keep existing thumbnail on fallback
+  } finally {
+    disposeVideoElement(thumbVid)
+    URL.revokeObjectURL(thumbUrl)
+  }
+
+  const trimInfo = {
+    ...orig,
+    duration: clipDuration,
+    file_size_bytes: trimmedBlob.size,
+    bitrate_kbps:
+      clipDuration > 0 ? Number(((trimmedBlob.size * 8) / clipDuration / 1000).toFixed(1)) : orig.bitrate_kbps,
+  }
+  const registered = registerPrecomputedVideoBlob(trimmedBlob, rec.originalFilename, trimInfo, freshThumb)
+  const trim = registered.video_info
+
+  return {
+    source_video_id: videoId,
+    trimmed_video_id: registered.video_id,
+    original_filename: rec.originalFilename,
+    stream_url: registered.stream_url,
+    thumbnail_url: registered.thumbnail_url,
+    start_time: safeStart,
+    cut_time: safeEnd,
+    removed_duration: Math.max(0, Number((orig.duration - trim.duration).toFixed(3))),
+    encoding_mode: 'range_reencode',
+    original_info: orig,
+    trimmed_info: trim,
+    quality_report: {
+      same_resolution: orig.width === trim.width && orig.height === trim.height,
+      same_fps: true,
+      audio_copied: false,
+      target_cut_delta_seconds: 0,
+    },
+  }
+}
+

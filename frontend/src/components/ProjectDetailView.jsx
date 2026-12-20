@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scissors,
   Share2,
   Smartphone,
   StickyNote,
@@ -30,6 +31,7 @@ import {
   formatDateTime,
   formatShortDate,
 } from '../utils/format'
+import { EditSavedVideoModal } from './EditSavedVideoModal'
 import { MetadataCard } from './MetadataCard'
 import { CHANNEL_OPTIONS, ChannelBadge, STATUS_OPTIONS, StatusBadge } from './StatusBadge'
 import { TemplatesModal } from './TemplatesModal'
@@ -135,6 +137,7 @@ export function ProjectDetailView({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [templatesOpen, setTemplatesOpen] = useState(false)
   const [videoLightboxOpen, setVideoLightboxOpen] = useState(false)
+  const [editVideoOpen, setEditVideoOpen] = useState(false)
   const [downloadedVideo, setDownloadedVideo] = useState(false)
   const [resolvedStandaloneUrl, setResolvedStandaloneUrl] = useState(null)
   const resolvedBlobUrlRef = useRef(null)
@@ -301,7 +304,7 @@ export function ProjectDetailView({
         resolvedBlobUrlRef.current = null
       }
     }
-  }, [isNew, project?.id, project?.source])
+  }, [isNew, project?.id, project?.source, project?.updated_at])
 
   const ensureStandaloneVideoLoaded = useCallback(async () => {
     if (resolvedStandaloneUrl) return resolvedStandaloneUrl
@@ -818,44 +821,59 @@ export function ProjectDetailView({
           </div>
         </div>
 
-        {/* Prominent 1-Tap Share to TikTok/Shorts/Reels + Download to Phone */}
+        {/* Prominent 1-Tap Share to TikTok/Shorts/Reels + Download to Phone + Edit/Re-trim Video */}
         {!isNew && (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              id="share-video-native-btn"
-              onClick={handleNativeShareVideo}
-              disabled={sharing || downloadingVideo}
-              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99] disabled:opacity-60"
-            >
-              {sharing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Share2 className="h-4 w-4" />}
-              {sharing ? 'Preparando video…' : 'Compartir a redes'}
-            </button>
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                id="share-video-native-btn"
+                onClick={handleNativeShareVideo}
+                disabled={sharing || downloadingVideo}
+                className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-bold text-[#04140D] transition hover:bg-emerald-400 active:scale-[0.99] disabled:opacity-60"
+              >
+                {sharing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Share2 className="h-4 w-4" />}
+                {sharing ? 'Preparando video…' : 'Compartir a redes'}
+              </button>
 
-            <button
-              type="button"
-              id="download-video-mobile-btn"
-              onClick={handleDownloadVideoToPhone}
-              disabled={downloadingVideo || sharing}
-              className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-sm font-semibold text-[#F4F4F6] transition hover:bg-[#2A2A34] active:scale-[0.99] disabled:opacity-60"
-            >
-              {downloadingVideo ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-                  Descargando de Drive…
-                </>
-              ) : downloadedVideo ? (
-                <>
-                  <Check className="h-4 w-4 text-emerald-400 stroke-[2.5]" />
-                  Descargando .mp4 ✓
-                </>
-              ) : (
-                <>
-                  <Smartphone className="h-4 w-4 text-zinc-300" />
-                  Descargar al celular (.mp4)
-                </>
-              )}
-            </button>
+              <button
+                type="button"
+                id="download-video-mobile-btn"
+                onClick={handleDownloadVideoToPhone}
+                disabled={downloadingVideo || sharing}
+                className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#1F1F26] px-4 text-sm font-semibold text-[#F4F4F6] transition hover:bg-[#2A2A34] active:scale-[0.99] disabled:opacity-60"
+              >
+                {downloadingVideo ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                    Descargando de Drive…
+                  </>
+                ) : downloadedVideo ? (
+                  <>
+                    <Check className="h-4 w-4 text-emerald-400 stroke-[2.5]" />
+                    Descargando .mp4 ✓
+                  </>
+                ) : (
+                  <>
+                    <Smartphone className="h-4 w-4 text-zinc-300" />
+                    Descargar al celular (.mp4)
+                  </>
+                )}
+              </button>
+            </div>
+
+            {IS_STANDALONE && (
+              <button
+                type="button"
+                id="edit-existing-video-btn"
+                onClick={() => setEditVideoOpen(true)}
+                disabled={downloadingVideo || sharing}
+                className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/18 active:scale-[0.99] disabled:opacity-60"
+              >
+                <Scissors className="h-4 w-4 text-emerald-400" />
+                Recortar o cambiar video (sin perder tus textos)
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -1231,6 +1249,23 @@ export function ProjectDetailView({
         onApplyTemplate={handleApplyTemplate}
         onNotify={onNotify}
       />
+
+      {/* Edit / Re-Trim Saved Repository Video Modal */}
+      {editVideoOpen && !isNew && project && (
+        <EditSavedVideoModal
+          project={project}
+          onClose={() => setEditVideoOpen(false)}
+          onNotify={onNotify}
+          onUpdated={(updatedProject) => {
+            if (resolvedBlobUrlRef.current?.startsWith('blob:')) {
+              URL.revokeObjectURL(resolvedBlobUrlRef.current)
+              resolvedBlobUrlRef.current = null
+            }
+            setResolvedStandaloneUrl(null)
+            onSaved?.(updatedProject)
+          }}
+        />
+      )}
 
       {/* Fullscreen Video Lightbox Modal */}
       {videoLightboxOpen && videoStreamUrl && (
