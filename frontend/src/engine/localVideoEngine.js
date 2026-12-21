@@ -698,9 +698,11 @@ export async function analyzeVideoAllInOne(blob, originalFilename, { frameCount 
       await seekVideo(video, t)
       if (k === 0) {
         thumbnailUrl = drawFrameDataUrl(video, 340, 0.78)
-        framesBase64.push(drawFrameDataUrl(video, 260, 0.55).split(',')[1])
-      } else {
-        framesBase64.push(drawFrameDataUrl(video, 260, 0.55).split(',')[1])
+      }
+      const frameUrl = drawFrameDataUrl(video, 260, 0.55)
+      const frameB64 = frameUrl?.includes(',') ? frameUrl.split(',')[1] : ''
+      if (frameB64 && frameB64.length >= 64) {
+        framesBase64.push(frameB64)
       }
     }
 

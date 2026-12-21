@@ -320,7 +320,40 @@ function parseJsonResponseText(text) {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim()
-  return JSON.parse(cleaned)
+  try {
+    return JSON.parse(cleaned)
+  } catch {
+    // Extract the outermost JSON object or array if the model added prose around it
+    const firstBrace = cleaned.indexOf('{')
+    const lastBrace = cleaned.lastIndexOf('}')
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1))
+    }
+    const firstBracket = cleaned.indexOf('[')
+    const lastBracket = cleaned.lastIndexOf(']')
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1))
+    }
+    throw new Error('Gemini devolvió un formato inesperado. Intenta de nuevo.')
+  }
+}
+
+function sanitizeGeminiParts(parts) {
+  const clean = []
+  for (const part of Array.isArray(parts) ? parts : []) {
+    if (!part || typeof part !== 'object') continue
+    if (typeof part.text === 'string') {
+      if (part.text.length > 0) clean.push({ text: part.text })
+    } else if (part.inlineData && typeof part.inlineData === 'object') {
+      const mime = String(part.inlineData.mimeType || '').trim()
+      const data = String(part.inlineData.data || '').replace(/\s+/g, '')
+      // Guard against empty/corrupted canvas data URLs ("data:,") which cause 400 INVALID_ARGUMENT
+      if (mime && data.length >= 64) {
+        clean.push({ inlineData: { mimeType: mime, data } })
+      }
+    }
+  }
+  return clean.length > 0 ? clean : [{ text: 'Responde en JSON válido.' }]
 }
 
 function scoreGeminiModelId(id) {
@@ -418,8 +451,18 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutM
     throw new Error('Primero guarda tu API Key gratuita de Google AI Studio (Gemini).')
   }
 
+  const safeParts = sanitizeGeminiParts(parts)
   const candidateModels = (await discoverAvailableGeminiModels(apiKey)).slice(0, 6)
   let lastError = null
+
+  const readApiErrorMessage = async (res) => {
+    try {
+      const errJson = await res.json()
+      return errJson?.error?.message || ''
+    } catch {
+      return ''
+    }
+  }
 
   // Allow 1 automatic backoff round if every candidate hits 429 RPM limit during huge batches
   for (let round = 0; round < 2; round += 1) {
@@ -429,11 +472,12 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutM
         model
       )}:generateContent?key=${encodeURIComponent(apiKey)}`
 
-      const postRequest = (disableThinking) => {
+      const postRequest = ({ disableThinking = true, jsonMime = true } = {}) => {
         const generationConfig = {
           temperature: 0.1,
-          maxOutputTokens: 65536,
-          responseMimeType: 'application/json',
+        }
+        if (jsonMime) {
+          generationConfig.responseMimeType = 'application/json'
         }
         if (disableThinking) {
           generationConfig.thinkingConfig = { thinkingBudget: 0 }
@@ -444,7 +488,7 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutM
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              contents: [{ role: 'user', parts }],
+              contents: [{ role: 'user', parts: safeParts }],
               generationConfig,
             }),
           },
@@ -452,28 +496,21 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutM
         )
       }
 
-      // Try fast non-thinking mode first (drops latency from ~60s to ~2-4s on Flash models!)
-      let res = await postRequest(true)
+      // Ladder: 1) fast no-thinking JSON -> 2) default thinking JSON -> 3) minimal config (fixes 400 INVALID_ARGUMENT on newer/older models!)
+      let res = await postRequest({ disableThinking: true, jsonMime: true })
       let apiMsg = ''
       if (!res.ok) {
-        try {
-          const errJson = await res.json()
-          apiMsg = errJson?.error?.message || ''
-        } catch {
-          // ignore JSON error
+        apiMsg = await readApiErrorMessage(res)
+        if (res.status === 400 && /API key/i.test(apiMsg)) {
+          throw new Error('Tu Gemini API Key no es válida. Revísala en aistudio.google.com/apikey.')
         }
-        // If this model doesn't support thinkingBudget: 0, retry immediately without thinkingConfig
-        if (res.status === 400 && /thinking/i.test(apiMsg)) {
-          res = await postRequest(false)
-          apiMsg = ''
-          if (!res.ok) {
-            try {
-              const errJson = await res.json()
-              apiMsg = errJson?.error?.message || ''
-            } catch {
-              // ignore
-            }
-          }
+        if (res.status === 400) {
+          res = await postRequest({ disableThinking: false, jsonMime: true })
+          apiMsg = res.ok ? '' : await readApiErrorMessage(res)
+        }
+        if (!res.ok && res.status === 400 && !/API key/i.test(apiMsg)) {
+          res = await postRequest({ disableThinking: false, jsonMime: false })
+          apiMsg = res.ok ? '' : await readApiErrorMessage(res)
         }
       }
 
@@ -496,11 +533,12 @@ async function callGeminiJson(parts, apiKeyOverride = null, { onStatus, timeoutM
         if (apiMsg) msg = apiMsg
         lastError = new Error(msg)
 
-        // Try next discovered model when a model is deprecated, not found, or temporarily overloaded
+        // Try next discovered model on 400 (model-specific invalid argument), 404, 503, or deprecated models
         if (
+          res.status === 400 ||
           res.status === 404 ||
           res.status === 503 ||
-          /no longer available|not found|not supported|deprecated/i.test(apiMsg)
+          /no longer available|not found|not supported|deprecated|invalid argument/i.test(apiMsg)
         ) {
           continue
         }
@@ -770,11 +808,18 @@ Devuelve EXCLUSIVAMENTE este JSON:
         timeoutMs: 90000,
       })
     } catch (err) {
-      // On slow mobile uplinks, automatically retry lightweight mode (images + filenames only)
+      const errMsg = err?.message || ''
       const hasAnyAudio = chunk.some((it) => Boolean(it.evidence?.audioBase64))
-      if (hasAnyAudio && /Tiempo agotado|conectar con Google Gemini/i.test(err?.message || '')) {
-        onProgress?.('Conexión lenta con audio — reintentando en modo rápido (imágenes + nombres)…')
+      if (hasAnyAudio && /Tiempo agotado|conectar con Google Gemini|invalid argument|400/i.test(errMsg)) {
+        onProgress?.('Reintentando bloque en modo ligero (imágenes + nombres)…')
         resp = await callGeminiJson(buildChunkParts(false), null, {
+          onStatus: onProgress,
+          timeoutMs: 60000,
+        })
+      } else if (/invalid argument|400/i.test(errMsg)) {
+        onProgress?.('Reintentando bloque por nombres de archivo y textos…')
+        const textOnlyParts = buildChunkParts(false).filter((p) => typeof p.text === 'string')
+        resp = await callGeminiJson(textOnlyParts, null, {
           onStatus: onProgress,
           timeoutMs: 60000,
         })
