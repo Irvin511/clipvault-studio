@@ -349,7 +349,7 @@ export function EditSavedVideoModal({ project, onClose, onUpdated, onNotify }) {
                   className="max-h-[320px] w-full cursor-pointer object-contain"
                 />
                 <div className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-lg bg-black/75 px-2.5 py-1 font-mono-code text-[11px] font-semibold text-white">
-                  {formatTimePrecise(currentTime)} / {formatTimePrecise(duration)}
+                  {formatTimecode(currentTime)} / {formatTimecode(duration)}
                 </div>
                 <button
                   type="button"
