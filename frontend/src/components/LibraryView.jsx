@@ -20,7 +20,6 @@ import {
   formatBytes,
   formatDateTime,
   formatPlannedDate,
-  formatShortDate,
   getCompletenessInfo,
   isPlannedDueOrToday,
 } from '../utils/format'
@@ -577,7 +576,7 @@ export function LibraryView({
                       <span className="truncate">
                         {isPublishedView && item.fecha_publicacion
                           ? `Publicado: ${formatDateTime(item.fecha_publicacion)}`
-                          : `Creado: ${formatShortDate(item.created_at)}`}
+                          : `Guardado: ${formatDateTime(item.created_at) || 'Sin fecha'}`}
                       </span>
 
                       <div className="flex shrink-0 items-center gap-1.5">

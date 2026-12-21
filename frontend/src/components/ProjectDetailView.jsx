@@ -29,7 +29,6 @@ import {
   buildCombinedMetadataText,
   downloadTextFile,
   formatDateTime,
-  formatShortDate,
 } from '../utils/format'
 import { EditSavedVideoModal } from './EditSavedVideoModal'
 import { MetadataCard } from './MetadataCard'
@@ -802,8 +801,12 @@ export function ProjectDetailView({
             </p>
 
             {!isNew && project?.created_at && (
-              <p className="text-[11px] text-zinc-500">
-                Creado: {formatShortDate(project.created_at)}
+              <p className="text-[11px] text-zinc-400">
+                Guardado: {formatDateTime(project.created_at)}
+                {project?.updated_at &&
+                Math.abs(new Date(project.updated_at).getTime() - new Date(project.created_at).getTime()) > 60000
+                  ? ` · Editado: ${formatDateTime(project.updated_at)}`
+                  : ''}
               </p>
             )}
 
